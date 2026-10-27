@@ -99,15 +99,29 @@ def _owner_loop() -> None:
             traceback.print_exc()
 
 
-def _get_sess(cfg, log):
+def _get_sess(cfg, log, profile=None):
     """拿一个可用的 Session：有活的就复用（顺手换上新任务的 log），没有才冷启动。
 
     复用前先戳一下浏览器还活着——用户手动关掉窗口、或 Chromium 崩了的情况下，
     旧对象还在但一碰就 TargetClosedError，必须丢掉重开，否则任务一上来全灭。
+
+    profile 非空时还要求「已开的浏览器就是开在这个目录上的」：账号切换后
+    cfg.user_data_dir 会指向别的账号，拿着旧窗口去登录等于在别人的 profile 里扫码。
     """
     from xianyu.browser import Session
     from xianyu.logger import ev
     global _SESS
+    want = Path(profile).resolve() if profile else Path(cfg.user_data_dir).resolve()
+    if _SESS is not None:
+        cur = _SESS.profile_dir
+        if cur is not None and Path(cur).resolve() != want:
+            ev(log, "session_switch",
+               f"账号 profile 变了，关掉旧窗口：{cfg.accounts.rel(cur)} → {cfg.accounts.rel(want)}")
+            try:
+                _SESS.close()
+            except Exception:
+                pass
+            _SESS = None
     if _SESS is not None:
         try:
             pg = _SESS.ctx.pages[0] if _SESS.ctx.pages else _SESS.ctx.new_page()
@@ -123,6 +137,7 @@ def _get_sess(cfg, log):
             _SESS = None
             ev(log, "session_rebuild", "旧浏览器已不可用（窗口被关或已崩溃），重新启动", level=30)
     s = Session(cfg, log)
+    s.profile_dir = want                 # 先钉住，start() 里也会按 cfg 再算一遍
     s.start()
     _SESS = s
     return s
@@ -137,6 +152,24 @@ def _drop_sess() -> None:
         except Exception:
             pass
         _SESS = None
+
+
+def _bind_account(cfg, sess, log):
+    """登录态确认之后，把「这轮是谁的账号」钉住，并返回该账号的 profile/库路径。
+
+    必须在开 Store 之前调用：cfg.db_path 是按活跃账号算的，先 open 再切账号
+    等于这一轮的操作流水记到上一个号身上。
+    """
+    from xianyu.accounts import mask
+
+    unb = str(sess.cookie_value(sess.LOGIN_COOKIE) or "")
+    if not unb:
+        # 读不到 unb 不该把任务拦死：沿用当前解析结果，大概率还是同一个号
+        log.warning("登录着但读不到 unb，本轮沿用当前账号目录")
+        return cfg.accounts.resolve()
+    p = cfg.accounts.register(unb, getattr(sess, "profile_dir", None))
+    log.info(f"账号 {mask(unb)} → 数据目录 {cfg.accounts.rel(p.db)}{cfg.accounts.last_note}")
+    return p
 
 
 class WebLogHandler(logging.Handler):
@@ -190,12 +223,15 @@ def _num(p: dict, key: str) -> float | None:
 
 
 def _cookie_db(cfg):
-    """profile 里的 Cookies 库路径。Chrome 120+ 放在 Default/Network/ 下。"""
-    for rel in ("Default/Network/Cookies", "Default/Cookies"):
-        p = cfg.user_data_dir / rel
-        if p.exists():
-            return p
-    return None
+    """profile 里的 Cookies 库路径。Chrome 120+ 放在 Default/Network/ 下。
+
+    优先级：正在跑的浏览器实际打开的那个 profile > 配置算出来的。
+    账号切换后 cfg 已经指向新账号，但浏览器可能还开在旧目录上，读错地方会
+    把「已登录」误判成「未登录」。
+    """
+    from xianyu.accounts import cookie_db_path
+    prof = getattr(_SESS, "profile_dir", None)
+    return cookie_db_path(prof or cfg.user_data_dir)
 
 
 def _cookie_probe(cfg) -> tuple[bool | None, str]:
@@ -245,6 +281,10 @@ def _session_payload(cfg) -> dict:
         d["syncing"] = bool(STATE["syncing"])
         d["last_sync"] = STATE["sync"]
         d["browser_open"] = _SESS is not None
+        try:
+            d["acct"] = cfg.accounts.summary()
+        except Exception as e:  # noqa: BLE001  台账坏了不该让整个状态接口 500
+            d["acct"] = {"enabled": False, "error": str(e)}
         # 登录/退出/同步线程一启动就把 phase 置成 waiting，前端据此锁按钮
         d["busy"] = (bool(STATE["running"]) or bool(STATE["syncing"])
                      or _SESSION["phase"] == "waiting")
@@ -258,6 +298,7 @@ def _login_worker():
     「核验」：有登录态 3~5 秒出结果，没有才弹二维码等 180 秒。
     浏览器走 _get_sess 复用：已有窗口就不再重开（窗口里的页面状态也不会被打断）。
     """
+    from xianyu.accounts import mask, tail
     from xianyu.browser import BlockedError
     from xianyu.config import load
     from xianyu.logger import setup
@@ -267,11 +308,15 @@ def _login_worker():
         cfg = load(ROOT / "config.yaml")
         log, _p = setup(cfg.log_dir, verbose=False)
         log.addHandler(WebLogHandler())
-        log.info("登录任务：打开浏览器并核验登录态")
+        acc = cfg.accounts
+        plan = acc.begin_login()
+        log.info("登录任务：profile=" + acc.rel(plan.profile)
+                 + ("（核验当前账号）" if plan.mode == "owned" else "（等待扫码）"))
 
-        sess = _get_sess(cfg, log)
+        sess = _get_sess(cfg, log, plan.profile)
         freshly = sess.ensure_login(interactive=True)
         if not sess.verify_login():
+            acc.end_login()
             with _LOCK:
                 _SESSION.update(
                     logged_in=False, account="", phase="fail", at=time.time(),
@@ -280,13 +325,43 @@ def _login_worker():
             log.error("登录核验未通过：扫码后页面仍要求登录")
             return
         unb = str(sess.cookie_value(sess.LOGIN_COOKIE) or "")
+        # 在 A 的 profile 里扫码登了 B：cookie 已经落进 A 的目录了，必须当场清掉。
+        # 不清的话，下次切回 A 会静默变成 B，去重库也会跟着错位。
+        if plan.mode == "owned" and plan.account and unb and unb != plan.account:
+            acc.end_login()
+            try:
+                sess.clear_login_cookies()
+            except Exception:  # noqa: BLE001
+                pass
+            _drop_sess()
+            with _LOCK:
+                _SESSION.update(
+                    logged_in=False, account="", phase="fail", at=time.time(),
+                    msg=f"你在账号尾号 {tail(plan.account)} 的登录环境里登了另一个号"
+                        f"（尾号 {tail(unb)}）。这次的登录态已清掉——请先点「退出」，"
+                        f"让工具换一个干净的 profile，再登录新账号。")
+            log.error(f"账号冲突：当前 profile 属于 {mask(plan.account)}，"
+                      f"但扫码登进来的是 {mask(unb)}，已清除本次登录态")
+            return
+
+        if not unb:
+            acc.end_login()
+            with _LOCK:
+                _SESSION.update(
+                    logged_in=False, account="", phase="fail", at=time.time(),
+                    msg="页面看起来登录了，但读不到 unb cookie，没法确定是哪个账号。"
+                        "请退出后重新扫码。")
+            log.error("登录核验通过但读不到 unb，无法建立账号目录")
+            return
+        paths = acc.register(unb)
         with _LOCK:
             _SESSION.update(
-                logged_in=True, has_cookie=True, account=unb[-6:], phase="ok",
+                logged_in=True, has_cookie=True, account=tail(unb), phase="ok",
                 at=time.time(),
-                msg="已登录（本次是重新扫码）" if freshly else "登录态有效，无需重新扫码")
-        log.info(f"登录态确认：unb={unb[:4]}…{unb[-4:]}，"
-                 f"{'新扫码' if freshly else '复用 profile'}")
+                msg=("已登录（本次是重新扫码）" if freshly else "登录态有效，无需重新扫码")
+                    + (f"｜数据目录 {acc.rel(paths.db)}"))
+        log.info(f"登录态确认：unb={mask(unb)}，{'新扫码' if freshly else '复用 profile'}；"
+                 f"独立库 {acc.rel(paths.db)}{acc.last_note}")
     except TimeoutError as e:
         with _LOCK:
             _SESSION.update(logged_in=False, account="", phase="timeout",
@@ -308,6 +383,11 @@ def _login_worker():
             log.error(f"登录异常：{e}")
             log.error(traceback.format_exc()[:1500])
     finally:
+        # 登录失败/超时也要还原，否则 resolve() 会一直钉在这次没成功的 profile 上
+        try:
+            acc.end_login()
+        except Exception:  # noqa: BLE001
+            pass
         _BROWSER_LOCK.release()
 
 
@@ -332,6 +412,12 @@ def _logout_worker():
         n, wiped = sess.clear_login_cookies()
         still = sess.has_login_cookie()
         _drop_sess()      # 登录态都没了，留个空窗口没意义，关掉等下次重开
+        # 浏览器已经关闭，这时才能安全地把「临时登录 profile」改名成 <unb>/profile。
+        # 台账里记的还是临时路径也能用，所以改名失败不影响功能，下次关服再试。
+        moved = cfg.accounts.finalize()
+        if moved and log:
+            log.info("账号 profile 已归档：" + "、".join(cfg.accounts.rel(
+                cfg.accounts.dir_for(u) / "profile") for u in moved))
 
         if still:
             with _LOCK:
@@ -344,7 +430,9 @@ def _logout_worker():
             _SESSION.update(logged_in=False, has_cookie=False, account="", phase="ok",
                             at=time.time(),
                             msg=f"已退出登录（清掉 {n} 个 cookie"
-                                + ("，含一次全清兜底" if wiped else "") + "）")
+                                + ("，含一次全清兜底" if wiped else "") + "）"
+                                + (f"；数据没删，仍归属尾号 {cfg.accounts.summary()['active_tail']}，"
+                                   f"下次登录别的号会切到它自己的库" if cfg.accounts.active() else ""))
         if log:
             log.info(f"退出登录完成：清掉 {n} 个 cookie" + ("（全清兜底）" if wiped else ""))
     except Exception as e:  # noqa: BLE001
@@ -382,6 +470,9 @@ def _sync_worker():
                                 at=time.time(), msg="登录态已失效，需要重新扫码")
             raise RuntimeError("登录态已失效，请点「登录 / 核验」扫码后再同步")
         unb = str(sess.cookie_value(sess.LOGIN_COOKIE) or "")
+        # 账号一确定就把数据切到它自己的库：sync-im 写的是 contact_cnt，
+        # 写错账号等于把 B 的历史会话记成 A 已经聊过的人。
+        _bind_account(cfg, sess, log)
         with _LOCK:
             _SESSION.update(logged_in=True, has_cookie=True, account=unb[-6:],
                             phase="ok", at=time.time(), msg="")
@@ -458,7 +549,6 @@ def _worker(p: dict):
                              "全自动发送未授权。可先勾「只填不发」试跑。")
 
         _STOP = auto.Stopper()
-        store = Store(cfg.db_path)
         rows: list[dict] = []
 
         def on_progress(d: dict):
@@ -477,6 +567,10 @@ def _worker(p: dict):
                                 at=time.time(), msg="登录态已失效，需要重新扫码")
             raise RuntimeError("登录态已失效，请点卡片顶部的「登录 / 核验」扫码后再运行")
         unb = str(sess.cookie_value(sess.LOGIN_COOKIE) or "")
+        # 库必须等账号确定之后再开：cfg.db_path 是按活跃账号算的，
+        # 提前 open 会拿错（甚至拿到还没认领的老库），这一轮的记录就记到别人身上了。
+        _bind_account(cfg, sess, log)
+        store = Store(cfg.db_path)
         with _LOCK:
             _SESSION.update(logged_in=True, has_cookie=True, account=unb[-6:],
                             phase="ok", at=time.time(), msg="")
@@ -517,6 +611,11 @@ def _worker(p: dict):
         with _LOCK:
             STATE["running"] = False
         _STOP = None
+        # Store 是每轮新开的（账号可能在两轮之间换了），关掉免得 WAL 越积越大
+        try:
+            store.close()  # type: ignore[possibly-undefined]
+        except Exception:  # noqa: BLE001
+            pass
         # 与 /api/start 里的 acquire 配对。正常情况下一定持有；
         # 万一将来有别的入口复用了 _worker，别让这里的 release 变成二次错误。
         try:
@@ -578,6 +677,10 @@ class Handler(BaseHTTPRequestHandler):
                 days = int((qs.get("days") or ["14"])[0])
                 cfg = load(ROOT / "config.yaml")
                 data = dashboard.collect(cfg.db_path, days=max(1, min(days, 120)))
+                _s = cfg.accounts.summary()
+                if _s.get("active_tail"):
+                    data["account"] = f"尾号 {_s['active_tail']}"
+                data["db"] = _s.get("db") or data["db"]
                 body = dashboard.render_html(data).encode("utf-8")
                 return self._send(200, body, "text/html; charset=utf-8")
             except FileNotFoundError:
@@ -753,6 +856,15 @@ def main(port: int | None = None) -> int:
             if _OWNER is not None:
                 _OWNER.join(timeout=10)
         except Exception:
+            pass
+        # 浏览器已经关了，趁机把临时登录 profile 归档成 <unb>/profile
+        try:
+            from xianyu.config import load
+
+            cfg = load(ROOT / "config.yaml")
+            for u in cfg.accounts.finalize():
+                print(f"  账号 profile 已归档：{cfg.accounts.rel(cfg.accounts.dir_for(u) / 'profile')}")
+        except Exception:  # noqa: BLE001
             pass
     return 0
 

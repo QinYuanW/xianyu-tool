@@ -261,6 +261,9 @@ def _collect(conn: sqlite3.Connection, db_path: Path, days: int) -> dict:
     return {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "db": str(db_path),
+        # 多账号隔离后，同一个看板页可能对应不同账号的库，
+        # 显式标出来，免得把 A 的数字当成 B 的
+        "account": "",
         "today": today,
         "kpi": {
             "sellers": int(seller_total),
@@ -662,7 +665,7 @@ def render_html(data: dict) -> str:
 
   <h1>闲鱼触达看板</h1>
   <div class="meta">
-    生成于 {data["generated_at"]} · 数据源 <code>{data["db"]}</code> ·
+    生成于 {data["generated_at"]} · {('<b>账号 ' + data["account"] + '</b> · ') if data.get("account") else ''}数据源 <code>{data["db"]}</code> ·
     累计采集商品 {k["seen"]} 个（被规则拦截 {k["rejected"]} 个）
   </div>
 
@@ -800,13 +803,21 @@ def render_html(data: dict) -> str:
 """
 
 
-def build(db_path: Path, out_dir: Path, days: int = 14) -> tuple[Path, dict]:
+def build(db_path: Path, out_dir: Path, days: int = 14,
+          account: str = "", db_label: str = "") -> tuple[Path, dict]:
     """取数 → 渲染 → 落盘。返回 (HTML 路径, 统计数据)。
 
     统计结果一起返回，是为了让 CLI 能顺手把摘要打在控制台上——
     否则要么重复查一遍库，要么为了看几个数字专门去开浏览器。
+
+    account / db_label 只影响页眉那行小字：多账号隔离后同一个看板对应
+    不同账号的库，必须让人一眼看出这是谁的数据。
     """
     data = collect(db_path, days=days)
+    if account:
+        data["account"] = account
+    if db_label:
+        data["db"] = db_label
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"dashboard_{time.strftime('%Y%m%d_%H%M%S')}.html"
     path.write_text(render_html(data), encoding="utf-8")

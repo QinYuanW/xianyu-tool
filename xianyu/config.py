@@ -12,8 +12,17 @@ from typing import Any
 
 import yaml
 
+from .accounts import Accounts
+
 DEFAULTS: dict[str, Any] = {
     "keywords": [],
+    # 多账号隔离：每个闲鱼账号一套 profile + 一套状态库。
+    # 关掉就退回「所有账号共用 .state/profile 和 .state/xianyu.db」的老行为，
+    # 只在你确定永远只用一个号时才建议关。
+    "accounts": {
+        "enabled": True,
+        "dir": ".state/accounts",
+    },
     "global": {
         "max_candidates_per_run": 30,
         "max_pages_per_keyword": 3,
@@ -141,11 +150,14 @@ class Config:
         self.auto = raw.get("auto") or {}
         self.browser = raw["browser"]
         self.output = raw["output"]
+        # 账号台账。db_path / user_data_dir 都从它派生，所以登录核验拿到 unb、
+        # 调用 accounts.register() 之后，同一次运行里后面的代码自然就用上新账号的库了。
+        self.accounts = Accounts(base_dir, raw.get("accounts") or {})
 
     # ---- 派生路径 ----
     @property
     def user_data_dir(self) -> Path:
-        return (self.base_dir / self.browser["user_data_dir"]).resolve()
+        return self.accounts.resolve().profile
 
     @property
     def out_dir(self) -> Path:
@@ -161,7 +173,7 @@ class Config:
 
     @property
     def db_path(self) -> Path:
-        p = self.base_dir / ".state" / "xianyu.db"
+        p = self.accounts.resolve().db
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
 

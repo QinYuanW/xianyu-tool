@@ -28,6 +28,37 @@ if TYPE_CHECKING:  # 只为类型标注，避免在没装 playwright 时连 --he
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def _bind_account(cfg: Config, sess: "Session", log) -> str:
+    """登录态确认之后，把「这轮是谁的账号」记下来，并切到该账号的独立库。
+
+    返回错误说明（空串 = 绑定成功）。账号冲突时已经顺手清掉了登录 cookie ——
+    在 A 的 profile 里扫码登了 B，cookie 已经落在 A 的目录里，不清掉的话
+    下次切回 A 会静默变成 B，两个号的去重基线会互相踩。
+    """
+    from .accounts import mask
+
+    acc = cfg.accounts
+    unb = str(sess.cookie_value(sess.LOGIN_COOKIE) or "")
+    if not unb:
+        # 读不到 unb 不该把整轮任务拦死：继续按当前解析出来的库跑，
+        # 大概率还是同一个号，只是没法更新台账
+        ev(log, "account_unknown", "登录着但读不到 unb，本轮沿用当前的账号目录", level=30)
+        return ""
+    plan = acc.plan
+    if plan and plan.mode == "owned" and plan.account and unb != plan.account:
+        try:
+            sess.clear_login_cookies()
+        except Exception:  # noqa: BLE001
+            pass
+        ev(log, "account_conflict",
+           f"profile 属于 {mask(plan.account)}，登录态却是 {mask(unb)}，已清除", level=40)
+        return (f"当前 profile 属于账号 {mask(plan.account)}，但登录态是 {mask(unb)}。\n"
+                f"   已经把这个登录态清掉了。请重新执行 run.bat login 扫一次码。")
+    paths = acc.register(unb, getattr(sess, "profile_dir", None))
+    ev(log, "account_bound", f"账号 {mask(unb)} → {acc.rel(paths.db)}{acc.last_note}")
+    return ""
+
+
 # ---------------------------------------------------------------- 检索
 def do_collect(cfg: Config, sess: "Session", store: Store, log, only: list[str] | None) -> list[dict]:
     specs = [k for k in cfg.keywords if not only or k.name in only]
@@ -425,13 +456,18 @@ def main(argv: list[str] | None = None) -> int:
     # 好处是 --cdp 没开、Playwright 没装、甚至闲鱼挂了，看板照样能出。
     if args.cmd == "stats":
         from . import dashboard
+        _s = cfg.accounts.summary()
         try:
-            path, data = dashboard.build(cfg.db_path, cfg.out_dir, days=args.days or 14)
+            path, data = dashboard.build(
+                cfg.db_path, cfg.out_dir, days=args.days or 14,
+                account=(f"尾号 {_s['active_tail']}" if _s.get("active_tail") else ""),
+                db_label=_s.get("db") or "")
         except FileNotFoundError as e:
             print(f"\n {e}\n 先跑一次 collect 或 auto，库建起来之后看板才有东西可看。\n",
                   file=sys.stderr)
             return 7
         print(dashboard.summary(data))
+        print(f"  数据账号      : {cfg.accounts.label()}")
         print(f"  看板文件      : {path}")
         print("=" * 58)
         print("  直接在浏览器里打开这个 html 就能看，数据是内嵌的，不依赖服务。\n")
@@ -461,6 +497,7 @@ def main(argv: list[str] | None = None) -> int:
             "has_sent": "有真实发送流水，已跳过（要强行改加 --force）",
         }
         print("\n" + "=" * 64)
+        print(f" 数据账号：{cfg.accounts.label()}")
         for r in rows:
             tag = why.get(r["state"], r["state"])
             name = f"（{r['name']}）" if r.get("name") else ""
@@ -478,7 +515,7 @@ def main(argv: list[str] | None = None) -> int:
     ev(log, "run_start",
        f"命令={args.cmd}  配置={cfg_path}  接管={cfg.browser.get('cdp_url') or '自启浏览器'}")
 
-    store = Store(cfg.db_path)
+    store = None
     files: list[Path] = []
     stats: dict = {}
     t0 = time.time()
@@ -493,6 +530,13 @@ def main(argv: list[str] | None = None) -> int:
               f"  python -m playwright install chromium", file=sys.stderr)
         return 2
 
+    # 登录前就要定好开哪个 profile：老 profile 还带着登录态就直接核验；
+    # 已经退出过（cookie 清干净了）就必须换一个空目录，否则新号的 cookie
+    # 会写进上一个号的 profile。必须在 Session 之前调，start() 时就要用。
+    if args.cmd == "login" and cfg.accounts.enabled:
+        plan = cfg.accounts.begin_login()
+        ev(log, "login_plan", f"profile={cfg.accounts.rel(plan.profile)} 模式={plan.mode}")
+
     try:
         with Session(cfg, log) as sess:
             if args.cmd == "debug":
@@ -506,7 +550,8 @@ def main(argv: list[str] | None = None) -> int:
                 cookie = sess.cookie_value(sess.LOGIN_COOKIE)
                 ok = sess.is_logged_in()
                 print("\n" + "=" * 56)
-                print(f" profile      : {cfg.user_data_dir}")
+                print(f" 账号         : {cfg.accounts.label()}")
+                print(f" profile      : {cfg.accounts.rel(sess.profile_dir or cfg.user_data_dir)}")
                 print(f" 登录 cookie  : {sess.LOGIN_COOKIE} = {cookie or '(无)'}")
                 print(f" 浏览器实测   : {'已登录' if ok else '未登录 / 会话已失效'}")
                 if ok:
@@ -519,6 +564,19 @@ def main(argv: list[str] | None = None) -> int:
                 return 0 if ok else 4
 
             freshly = sess.ensure_login(interactive=True)
+
+            # 走到这里的都是要动数据的命令（login / collect / run / auto / sync-im）。
+            # 账号身份只有登录后才拿得到，所以 Store 必须等认领之后再开：
+            # 提前 open 会按「上一次的活跃账号」建库，这轮记录就记到别人身上了。
+            err = _bind_account(cfg, sess, log)
+            if err:
+                if args.cmd == "login":
+                    print("\n" + "=" * 60)
+                    print(f" ✗ {err}")
+                    print("=" * 60 + "\n")
+                    return 3
+                raise RuntimeError(err)
+            store = Store(cfg.db_path)
 
             if args.cmd == "sync-im":
                 # 把「我聊过谁」从消息页同步进本地库。
@@ -536,6 +594,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 print("\n" + "=" * 58)
                 print(" ✓ 已从消息页同步历史会话")
+                print(f"   账号归属          : {cfg.accounts.label()}")
                 print(f"   本次解析会话      : {r['peers']} 个卖家")
                 print(f"   其中之前已标记过  : {r['already']} 个")
                 print(f"   本次新增标记      : {r['marked']} 个")
@@ -569,12 +628,13 @@ def main(argv: list[str] | None = None) -> int:
                     return 3
                 if freshly:
                     print("\n" + "=" * 60)
-                    print(" ✓ 登录成功，登录态已保存到 .state/profile")
+                    print(f" ✓ 登录成功，登录态已保存到 {cfg.accounts.rel(sess.profile_dir or cfg.user_data_dir)}")
                 else:
                     print("\n" + "=" * 60)
                     print(" ✓ 当前已经是登录态，无需重新扫码")
                 cookie = sess.cookie_value(sess.LOGIN_COOKIE)
                 print(f"   {sess.LOGIN_COOKIE} = {cookie or '(空)'}")
+                print(f"   账号归属     : {cfg.accounts.label()}{cfg.accounts.last_note}")
                 print("   已二次验证：打开消息页不再要求登录。")
                 print("   后续 collect / run 会直接复用，不用再扫。")
                 print("   浏览器马上关闭，这是正常现象，不是失败。")
@@ -661,7 +721,8 @@ def main(argv: list[str] | None = None) -> int:
         log.error(f"运行失败：{e}")
         return 1
     finally:
-        store.close()
+        if store is not None:
+            store.close()
 
 
 if __name__ == "__main__":

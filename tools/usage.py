@@ -52,7 +52,13 @@ auto 常用参数：
             run.bat unmark 2217132380838 2208931433105
           有真实发送流水的卖家默认会被跳过（防手滑），确实要清就加 --force
   stats   跑几轮之后回来看：谁被打过招呼、哪件商品发过、哪些只填没发。
-          不需要开浏览器、不需要登录，直接读 .state/xianyu.db。
+          不需要开浏览器、不需要登录，直接读当前账号的库
+          （.state/accounts/<账号ID>/xianyu.db；单账号模式是 .state/xianyu.db）。
+
+多账号：
+  每个闲鱼账号一套独立的登录态 + 独立的去重库，换号不会串数据。
+  第一次登录核验成功后，老库会自动复制进 .state/accounts/<账号ID>/。
+  想退回「所有号共用一份数据」，把 config.yaml 里 accounts.enabled 改 false。
 
 stats 参数：
   run.bat stats --open       生成后自动用浏览器打开

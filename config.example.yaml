@@ -29,6 +29,18 @@ keywords:
     price_min: 300
     price_max: 1800
 
+# ---------- 1.5 多账号隔离 ----------
+# 每个闲鱼账号一套独立的浏览器 profile + 一套独立的去重/统计库。
+# 打开后：A 号打过招呼的卖家，B 号不会当成「已聊过」跳过；
+# 两个号的已聊过名单、发送流水、触达看板各算各的。
+# 目录（首次登录自动建，老数据自动复制进第一个账号）：
+#   .state/accounts/<账号ID>/profile      该账号的登录态
+#   .state/accounts/<账号ID>/xianyu.db    该账号的去重/统计库
+#   .state/accounts.json                  账号台账（当前是哪个号）
+accounts:
+  enabled: true
+  dir: ".state/accounts"
+
 # ---------- 2. 全局数量与地区 ----------
 global:
   max_candidates_per_run: 15   # 单次运行最多进入候选池的总条数

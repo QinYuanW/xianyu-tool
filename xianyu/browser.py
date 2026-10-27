@@ -298,6 +298,10 @@ class Session:
         self._own_page = None         # 接管模式下专用的标签页，不碰用户的页面
         self._work_page = None        # 流式模式下专做「进详情/聊天」的标签页
         self.ctx: BrowserContext | None = None
+        # 启动时真正用的 profile 目录。必须存一份快照：登录核验拿到 unb 后
+        # cfg.accounts.register() 会让 cfg.user_data_dir 指向账号目录，
+        # 那时浏览器还开在旧路径上，再去读 cfg 就指错地方了（cookie 探针会失灵）。
+        self.profile_dir: Path | None = None
         self.retry = Retry(log)
 
     # ---------- 生命周期 ----------
@@ -343,16 +347,18 @@ class Session:
             return
 
         self._pw = sync_playwright().start()
-        self.cfg.user_data_dir.mkdir(parents=True, exist_ok=True)
+        # 外面预设了 profile_dir 就用它（控制台切换账号时用），否则按配置算
+        self.profile_dir = Path(self.profile_dir or self.cfg.user_data_dir)
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
         self.ctx = self._pw.chromium.launch_persistent_context(
-            user_data_dir=str(self.cfg.user_data_dir),
+            user_data_dir=str(self.profile_dir),
             headless=bool(b["headless"]),
             slow_mo=int(b["slow_mo_ms"]),
             viewport={"width": 1440, "height": 900},
             args=["--disable-blink-features=AutomationControlled"],
         )
         self.ctx.set_default_timeout(int(b["navigation_timeout_ms"]))
-        ev(self.log, "session_start", f"浏览器已启动，profile={self.cfg.user_data_dir}")
+        ev(self.log, "session_start", f"浏览器已启动，profile={self.profile_dir}")
 
     def close(self) -> None:
         try:

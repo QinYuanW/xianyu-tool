@@ -133,6 +133,7 @@
       <button id="btnSync" title="读一遍消息页，把你在用本工具之前手动聊过的卖家补进「已聊过」基线，避免重复打招呼">同步会话</button>
       <button id="btnLogout" class="danger" title="清除 profile 里的闲鱼登录 cookie">退出</button>
     </div>
+    <div class="hint" id="acctNote" style="margin:2px 0 10px;padding:0 14px"></div>
 
     <div class="bd">
       <div id="banner" class="banner err"></div>
@@ -448,6 +449,24 @@ async function pollSession(){
   $("btnLogin").disabled = busy;
   $("btnSync").disabled = busy;
   $("btnLogout").disabled = busy || (d.logged_in === false && d.has_cookie === false);
+
+  // 账号归属：去重、看板、发送流水都跟着这个目录走，换号各算各的。
+  // 单独一行小字，不跟登录态挤在一起（那一行已经三个按钮了）。
+  const a = d.acct || {};
+  const note = $("acctNote");
+  if (a.enabled === false){
+    note.textContent = "多账号隔离已关闭：所有账号共用一套数据（config.yaml → accounts.enabled）";
+    note.title = a.db ? "当前库：" + a.db : "";
+  } else if (a.active_tail){
+    note.textContent = `账号数据：尾号 ${a.active_tail} 独立一份 · ${a.db}`;
+    note.title = "这个账号的去重名单、发送流水、看板都只统计它自己\n"
+               + "库：" + a.db + "\n登录态：" + a.profile;
+  } else if (a.db){
+    note.textContent = `账号数据：还没绑定账号，暂用 ${a.db}`;
+    note.title = "登录一次并核验成功后，会自动建立这个账号的独立目录";
+  } else {
+    note.textContent = "";
+  }
 
   // 上次同步的结果：常驻一行小字，省得每次都去翻日志
   const s = d.last_sync;
