@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import sqlite3
 import sys
 import threading
@@ -39,12 +40,19 @@ STATE = {
 }
 _LOCK = threading.Lock()
 _STOP = None          # auto.Stopper
-_THREAD: threading.Thread | None = None
 
 # 浏览器归属锁：跑任务 / 登录核验 / 退出登录 三件事都要独占 profile。
 # 两个 Chromium 同时 launch_persistent_context 同一个 user_data_dir 会直接崩，
 # 而且崩的是「后起的那个」，看起来像是新功能有 bug。
 _BROWSER_LOCK = threading.Lock()
+
+# 常驻「浏览器主线程」：Playwright 的 sync API 对象只能在建它的那个线程里用，
+# 所以任务/登录/退出不能各开各的线程各开各的浏览器——全部排进 _JOBS 队列，
+# 由 _owner_loop 一个线程顺序执行。Session 活在两次任务之间，浏览器窗口不关，
+# 下次任务直接复用（省掉 3~6 秒冷启动，登录态也一直是热的）。
+_JOBS: "queue.Queue" = queue.Queue()
+_OWNER: threading.Thread | None = None
+_SESS = None          # owner 线程持有的长活 Session；None = 浏览器还没开
 
 # 登录态缓存。精确判定要开浏览器 goto /im（6~8 秒 + 弹窗），不能放进页面轮询，
 # 所以分两层：
@@ -60,6 +68,73 @@ _SESSION = {
     "at": 0.0,
     "cookie_hint": "",
 }
+
+
+def _ensure_owner() -> None:
+    """保证常驻线程活着。它死了（理论上不会）就重新拉一个，Session 丢了就重开。"""
+    global _OWNER
+    if _OWNER is None or not _OWNER.is_alive():
+        _OWNER = threading.Thread(target=_owner_loop, name="browser-owner", daemon=True)
+        _OWNER.start()
+
+
+def _owner_loop() -> None:
+    """浏览器唯一的操作者。每个队列元素是一个无参函数，直接在当前线程跑。"""
+    global _SESS
+    while True:
+        job = _JOBS.get()
+        if job is None:                      # 关服哨兵
+            if _SESS is not None:
+                try:
+                    _SESS.close()
+                except Exception:
+                    pass
+                _SESS = None
+            break
+        try:
+            job()
+        except Exception:                    # noqa: BLE001  job 内部已兜底，这里双保险
+            traceback.print_exc()
+
+
+def _get_sess(cfg, log):
+    """拿一个可用的 Session：有活的就复用（顺手换上新任务的 log），没有才冷启动。
+
+    复用前先戳一下浏览器还活着——用户手动关掉窗口、或 Chromium 崩了的情况下，
+    旧对象还在但一碰就 TargetClosedError，必须丢掉重开，否则任务一上来全灭。
+    """
+    from xianyu.browser import Session
+    from xianyu.logger import ev
+    global _SESS
+    if _SESS is not None:
+        try:
+            pg = _SESS.ctx.pages[0] if _SESS.ctx.pages else _SESS.ctx.new_page()
+            pg.evaluate("1")                 # 最便宜的存活探针
+            _SESS.cfg, _SESS.log = cfg, log
+            ev(log, "session_reuse", "复用已打开的浏览器（上次任务未关闭）")
+            return _SESS
+        except Exception:
+            try:
+                _SESS.close()
+            except Exception:
+                pass
+            _SESS = None
+            ev(log, "session_rebuild", "旧浏览器已不可用（窗口被关或已崩溃），重新启动", level=30)
+    s = Session(cfg, log)
+    s.start()
+    _SESS = s
+    return s
+
+
+def _drop_sess() -> None:
+    """显式关浏览器（退出登录后没必要留窗口；只由 owner 线程自己调用）。"""
+    global _SESS
+    if _SESS is not None:
+        try:
+            _SESS.close()
+        except Exception:
+            pass
+        _SESS = None
 
 
 class WebLogHandler(logging.Handler):
@@ -145,23 +220,27 @@ def _cookie_probe(cfg) -> tuple[bool | None, str]:
         finally:
             con.close()
     except Exception as e:  # noqa: BLE001
-        # 浏览器正在跑时库会被锁住，读不出来就先别下结论：
-        # 「读不到」不等于「没登录」，等任务结束浏览器一关，下一轮轮询就能读到
-        return None, f"cookie 库正被浏览器占用（{type(e).__name__}），任务结束后恢复显示"
+        # 浏览器常驻模式下库会一直被锁，读不出来就先别下结论：
+        # 「读不到」不等于「没登录」，保留上次核验的结论，以 _SESSION 为准
+        return None, f"cookie 库正被浏览器占用（{type(e).__name__}），以最近一次核验为准"
     return (True, "") if row else (False, "profile 里没有 unb cookie")
 
 
 def _session_payload(cfg) -> dict:
     has, hint = _cookie_probe(cfg)
     with _LOCK:
-        _SESSION["has_cookie"] = has
-        if has is False:
-            # 库都干净了，就没必要再开浏览器确认
-            _SESSION["logged_in"] = False
-            _SESSION["account"] = ""
+        if has is not None:
+            _SESSION["has_cookie"] = has
+            if has is False:
+                # 库都干净了，就没必要再开浏览器确认
+                _SESSION["logged_in"] = False
+                _SESSION["account"] = ""
+        # has 是 None：浏览器常驻把库锁住了，查不了也不该查——
+        # 保留上次核验的 logged_in/account，别让绿点每 3 秒闪回黄点
         d = dict(_SESSION)
         d["cookie_hint"] = hint
         d["running"] = bool(STATE["running"])
+        d["browser_open"] = _SESS is not None
         # 登录/退出线程一启动就把 phase 置成 waiting，前端据此锁按钮
         d["busy"] = bool(STATE["running"]) or _SESSION["phase"] == "waiting"
     return d
@@ -172,8 +251,9 @@ def _login_worker():
 
     ensure_login 内部本来就「已登录 → 立刻返回 False」，所以这个按钮天然兼职
     「核验」：有登录态 3~5 秒出结果，没有才弹二维码等 180 秒。
+    浏览器走 _get_sess 复用：已有窗口就不再重开（窗口里的页面状态也不会被打断）。
     """
-    from xianyu.browser import BlockedError, Session
+    from xianyu.browser import BlockedError
     from xianyu.config import load
     from xianyu.logger import setup
 
@@ -184,24 +264,24 @@ def _login_worker():
         log.addHandler(WebLogHandler())
         log.info("登录任务：打开浏览器并核验登录态")
 
-        with Session(cfg, log) as sess:
-            freshly = sess.ensure_login(interactive=True)
-            if not sess.verify_login():
-                with _LOCK:
-                    _SESSION.update(
-                        logged_in=False, account="", phase="fail", at=time.time(),
-                        msg="扫码后页面仍要求登录，登录态没生效。常见原因：手机点完「确认登录」"
-                            "马上就关了窗口、同账号在别处登录把它顶掉了、或触发了安全验证。")
-                log.error("登录核验未通过：扫码后页面仍要求登录")
-                return
-            unb = str(sess.cookie_value(sess.LOGIN_COOKIE) or "")
+        sess = _get_sess(cfg, log)
+        freshly = sess.ensure_login(interactive=True)
+        if not sess.verify_login():
             with _LOCK:
                 _SESSION.update(
-                    logged_in=True, has_cookie=True, account=unb[-6:], phase="ok",
-                    at=time.time(),
-                    msg="已登录（本次是重新扫码）" if freshly else "登录态有效，无需重新扫码")
-            log.info(f"登录态确认：unb={unb[:4]}…{unb[-4:]}，"
-                     f"{'新扫码' if freshly else '复用 profile'}")
+                    logged_in=False, account="", phase="fail", at=time.time(),
+                    msg="扫码后页面仍要求登录，登录态没生效。常见原因：手机点完「确认登录」"
+                        "马上就关了窗口、同账号在别处登录把它顶掉了、或触发了安全验证。")
+            log.error("登录核验未通过：扫码后页面仍要求登录")
+            return
+        unb = str(sess.cookie_value(sess.LOGIN_COOKIE) or "")
+        with _LOCK:
+            _SESSION.update(
+                logged_in=True, has_cookie=True, account=unb[-6:], phase="ok",
+                at=time.time(),
+                msg="已登录（本次是重新扫码）" if freshly else "登录态有效，无需重新扫码")
+        log.info(f"登录态确认：unb={unb[:4]}…{unb[-4:]}，"
+                 f"{'新扫码' if freshly else '复用 profile'}")
     except TimeoutError as e:
         with _LOCK:
             _SESSION.update(logged_in=False, account="", phase="timeout",
@@ -227,13 +307,12 @@ def _login_worker():
 
 
 def _logout_worker():
-    """后台退出登录：开一个浏览器把身份 cookie 清掉再关。
+    """后台退出登录：清掉身份 cookie，然后关掉留着的浏览器窗口。
 
     为什么不直接删磁盘上的 Cookies 文件：浏览器没在跑的时候删文件也不会让
     已落盘的加密指纹失效，而且下次启动 Chrome 可能从 LevelDB 里恢复回来。
     走 ctx.clear_cookies() 是唯一能保证 Chrome 自己把变更写回去的路子。
     """
-    from xianyu.browser import Session
     from xianyu.config import load
     from xianyu.logger import setup
 
@@ -244,9 +323,10 @@ def _logout_worker():
         log.addHandler(WebLogHandler())
         log.info("退出登录：清除 profile 里的身份 cookie")
 
-        with Session(cfg, log) as sess:
-            n, wiped = sess.clear_login_cookies()
-            still = sess.has_login_cookie()
+        sess = _get_sess(cfg, log)
+        n, wiped = sess.clear_login_cookies()
+        still = sess.has_login_cookie()
+        _drop_sess()      # 登录态都没了，留个空窗口没意义，关掉等下次重开
 
         if still:
             with _LOCK:
@@ -273,10 +353,14 @@ def _logout_worker():
 
 
 def _worker(p: dict):
-    """后台任务：一个完整的 auto 运行。异常一律捕获，不能让线程静默死掉。"""
+    """后台任务：一个完整的 auto 运行。异常一律捕获，不能让线程静默死掉。
+
+    浏览器用 _get_sess 复用，任务结束后**不关**——留着窗口，下次任务省掉
+    冷启动；只有退出登录或关服务时才会真正关掉它。
+    """
     global _STOP
     from xianyu import auto
-    from xianyu.browser import BlockedError, Session
+    from xianyu.browser import BlockedError
     from xianyu.config import load
     from xianyu.logger import setup
     from xianyu.store import Store
@@ -323,24 +407,24 @@ def _worker(p: dict):
                 STATE["progress"] = d
                 STATE["result"] = {"summary": d, "rows": list(rows), "partial": True}
 
-        with Session(cfg, log) as sess:
-            # 开跑前必须确认登录态。少了这一步，登录失效时任务不会报错，
-            # 只会「搜索页一条都抓不到、每个商品都失败」，人根本猜不到是没登录。
-            if not sess.is_logged_in():
-                with _LOCK:
-                    _SESSION.update(logged_in=False, account="", phase="fail",
-                                    at=time.time(), msg="登录态已失效，需要重新扫码")
-                raise RuntimeError("登录态已失效，请点卡片顶部的「登录 / 核验」扫码后再运行")
-            unb = str(sess.cookie_value(sess.LOGIN_COOKIE) or "")
+        sess = _get_sess(cfg, log)
+        # 开跑前必须确认登录态。少了这一步，登录失效时任务不会报错，
+        # 只会「搜索页一条都抓不到、每个商品都失败」，人根本猜不到是没登录。
+        if not sess.is_logged_in():
             with _LOCK:
-                _SESSION.update(logged_in=True, has_cookie=True, account=unb[-6:],
-                                phase="ok", at=time.time(), msg="")
-            res = auto.run(cfg, sess, store, log, task, stopper=_STOP,
-                           progress=on_progress, records=rows)
+                _SESSION.update(logged_in=False, account="", phase="fail",
+                                at=time.time(), msg="登录态已失效，需要重新扫码")
+            raise RuntimeError("登录态已失效，请点卡片顶部的「登录 / 核验」扫码后再运行")
+        unb = str(sess.cookie_value(sess.LOGIN_COOKIE) or "")
+        with _LOCK:
+            _SESSION.update(logged_in=True, has_cookie=True, account=unb[-6:],
+                            phase="ok", at=time.time(), msg="")
+        res = auto.run(cfg, sess, store, log, task, stopper=_STOP,
+                       progress=on_progress, records=rows)
 
         with _LOCK:
             STATE["result"] = {"summary": res, "rows": rows}
-        log.info(f"任务结束：{res}")
+        log.info(f"任务结束：{res}；浏览器保持打开，下次任务直接复用")
 
     except BlockedError as e:
         with _LOCK:
@@ -474,7 +558,6 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, b"not found", "text/plain; charset=utf-8")
 
     def do_POST(self):
-        global _THREAD
         path = urlparse(self.path).path
 
         if path == "/api/start":
@@ -491,10 +574,10 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.update({"running": True, "started_at": time.time(), "logs": deque(maxlen=600),
                               "progress": {}, "result": None, "error": "", "params": p})
             try:
-                _THREAD = threading.Thread(target=_worker, args=(p,), daemon=True)
-                _THREAD.start()
+                _ensure_owner()
+                _JOBS.put(lambda p=p: _worker(p))
             except Exception as e:  # noqa: BLE001
-                # 线程都没起来，锁和状态得还回去，否则页面会永远卡在「运行中」
+                # 活儿都没排上，锁和状态得还回去，否则页面会永远卡在「运行中」
                 _BROWSER_LOCK.release()
                 with _LOCK:
                     STATE["running"] = False
@@ -511,7 +594,8 @@ class Handler(BaseHTTPRequestHandler):
                 _SESSION.update(phase="waiting", at=time.time(),
                                 msg="浏览器已打开，请用闲鱼 App 扫码（已登录则会直接核验通过）")
             try:
-                threading.Thread(target=_login_worker, daemon=True).start()
+                _ensure_owner()
+                _JOBS.put(_login_worker)
             except Exception as e:  # noqa: BLE001
                 _BROWSER_LOCK.release()
                 with _LOCK:
@@ -529,7 +613,8 @@ class Handler(BaseHTTPRequestHandler):
                 _SESSION.update(phase="waiting", at=time.time(),
                                 msg="正在清除登录态（要开一次浏览器才能把 cookie 写回 profile）")
             try:
-                threading.Thread(target=_logout_worker, daemon=True).start()
+                _ensure_owner()
+                _JOBS.put(_logout_worker)
             except Exception as e:  # noqa: BLE001
                 _BROWSER_LOCK.release()
                 with _LOCK:
@@ -565,6 +650,14 @@ def main(port: int | None = None) -> int:
         print("\n已停止。")
     finally:
         srv.server_close()
+        # 让常驻线程把还开着的浏览器关掉（Ctrl+C 正常退出才会走到这里；
+        # 直接杀进程的话 Chromium 会变成孤儿，手动关窗口即可）
+        try:
+            _JOBS.put(None)
+            if _OWNER is not None:
+                _OWNER.join(timeout=10)
+        except Exception:
+            pass
     return 0
 
 
