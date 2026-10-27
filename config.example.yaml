@@ -1,0 +1,122 @@
+# ============================================================
+#  闲鱼检索 + 话术草稿助手  配置文件
+#  改动这里即可，不需要动代码
+# ============================================================
+
+# ---------- 1. 关键词与筛选条件 ----------
+keywords:
+  - name: "iPhone 13 128G"
+    max_items: 8            # 本关键词最多产出 8 个候选（进入确认环节的上限）
+    # 实测 2026-10：iPhone 13 128G 国行二手成交集中在 900–1500，
+    # 原来设 1500–2600 会把整页结果全判成 price_below，一条候选都出不来。
+    price_min: 900
+    price_max: 1700
+    must_include: ["国行"]   # 标题必须全部包含
+    # 型号排除很重要：搜「13」会把「13 Pro」带进来，价格差一大截，
+    # 实测同页就有 ¥1399 的 13 Pro 混在 ¥1088 的 13 里。
+    must_exclude: ["配件", "贴膜", "壳", "Pro"]  # 满足任一即排除
+
+  - name: "ThinkPad X1 Carbon"
+    max_items: 6
+    price_min: 1000
+    price_max: 4500
+    must_include: []
+    must_exclude: ["主板", "键盘膜", "电池坏"]
+    region_allow: ["杭州", "上海"]   # 关键词级地区白名单，留空则用全局
+
+  - name: "戴森吹风机"
+    max_items: 5
+    price_min: 300
+    price_max: 1800
+
+# ---------- 2. 全局数量与地区 ----------
+global:
+  max_candidates_per_run: 15   # 单次运行最多进入候选池的总条数
+  max_pages_per_keyword: 3     # 每个关键词最多翻几页
+  max_per_seller: 1            # 同一卖家最多取几条（防止单卖家刷屏结果）
+  # 卖家昵称/ID 只在商品详情页有，搜索卡片一个字段都没有（实测）。
+  # 开启后只对通过初筛的条目翻详情页，每条约 2–4 秒，
+  # 换来报告里有卖家昵称，且 max_per_seller 真正生效（关掉它这条配额是空转的）。
+  enrich_seller: true
+  # 详情页之间的随机停顿（秒）。密集连开详情页最容易触发风控，
+  # 参考 get_jobs 实测：7 分钟连刷 297 个详情页即被弹安全验证页。
+  # 被风控过就调大，比如 [4, 8]；想跑快就 [1, 2]，但别低于 1 秒。
+  enrich_interval_sec: [1.5, 3.5]
+  region_allow: []             # 全局地区白名单，空 = 不限
+  region_deny: ["新疆", "西藏"] # 全局地区黑名单（运费/时效不划算的常见写法）
+
+# ---------- 3. 触达节奏 ----------
+outreach:
+  enabled: true
+  max_chats_per_run: 6         # 单次运行最多发起几个会话
+  max_chats_per_day: 20        # 当日累计上限（跨进程累计，存在 sqlite 里）
+  min_interval_sec: 45         # 相邻两次操作的最短间隔
+  max_interval_sec: 120        # 最长间隔，实际取 [min, max] 随机值
+  cooldown_every_n: 5          # 连续 5 次后强制长休息
+  cooldown_seconds: 300
+  require_manual_confirm: true # run 子命令的人工闸门，必须为 true
+  # 全自动发送（auto 子命令 / web 控制台）的授权开关。
+  # 只有这里写成 true，auto 才允许真的把消息发出去；
+  # 关着的时候 auto 只能配 --dry-run 使用（只填话术不发送）。
+  auto_send_ack: false
+  signature: ""                # 追加在话术末尾的签名，如 "—— 杭州自提"
+  message_template: |
+    你好，看到你在出「{title}」，{price} 这个价格还在吗？
+    我这两天可以自提，方便的话回我一下，谢谢～
+
+# ---------- 3.5 全自动模式 ----------
+# auto 子命令与 web 控制台共用这一段。
+auto:
+  max_send: 6                  # 单次最多发出几条
+  max_scan: 30                 # 单次最多查看几个商品
+  max_pages: 1                 # 翻几页（每页都会重新应用筛选，不会丢条件）
+  min_interval_sec: 20         # 两条消息之间的随机停留
+  max_interval_sec: 45
+  filters:                     # web 表单的默认值，实际以页面提交为准
+    sort: "综合"               # 综合 | 最近活跃 | 距离最近 | 信用排序
+    time: "最新"               # 最新 | 1天内 | 3天内 | 7天内 | 14天内
+    order: ""                  # 留空 = 不指定；或 价格从低到高 / 价格从高到低
+    price: [null, null]        # [最低, 最高]，null = 不限
+    checks: []                 # 个人闲置 / 验货宝 / 验号担保 / 包邮 / 超赞鱼小铺 / 全新 / 严选 / 转卖
+    region: ""                 # 地区浮层未接入，填写后仅在本地过滤兜底
+
+# ---------- 4. 浏览器与页面选择器 ----------
+# 页面改版时只需要改这里的 selectors，配合 `python -m xianyu debug` 抓现场
+browser:
+  headless: false                      # 建议保持 false，登录和确认都需要可见窗口
+  user_data_dir: ".state/profile"      # 登录态目录，别提交到 git
+  # 留空 = 工具自己启动浏览器（默认，最省事）
+  # 填 http://127.0.0.1:9222 = 接管一个已开的 Chrome（调试选择器时用这个）
+  #   python tools/open_chrome.py --profile playwright   # 用已登录的 profile 开真实 Chrome
+  #   run.bat collect --cdp http://127.0.0.1:9222
+  cdp_url: ""
+  slow_mo_ms: 80                       # 每步操作放慢的毫秒数
+  navigation_timeout_ms: 30000
+  login_check_url: "https://www.goofish.com/im"
+  login_wait_sec: 180
+  search_url_template: "https://www.goofish.com/search?q={q}&page={page}"
+  # 选择器说明（2026-10 实测，闲鱼前端用 CSS Modules，类名带哈希后缀）
+  # 统一用「[class*='可读前缀']」，只依赖前缀，改版时换哈希不影响。
+  selectors:
+    # 只能用 item?id= 这种严格写法。写成 a[href*='item'] 会把
+    # goofish.com/search?spm=...sitemap.2 这类导航链接也算成商品（s"item"ap）。
+    result_card: "a[href*='item?id=']"
+    title: "[class*='main-title']"        # <span class="main-title--xxxx">
+    price: "[class*='price-wrap']"        # 内含 ¥ / 数字 / 小数三段
+    region: "[class*='seller-text']"      # 这一栏是地区（如「湖南」），不是卖家昵称
+    want: "[class*='price-desc']"         # 「11人想要」或「累计降价120元」，靠正则取数字
+    # 下面两个是**商品详情页**的选择器，不在搜索卡片上。
+    # 详情页实测结构：nick 容器 + 指向 personal?userId= 的主页锚点。
+    # 旁边的标签行还带着「来闲鱼5年 / 卖出766件宝贝 / 好评率99%」，由代码正则提取。
+    seller_nick: "[class*='item-user-info-nick'], [class*='user-info-nick']"
+    seller_link: "a[href*='userId=']"
+    seller: ""                            # 卡片内无卖家 ID/昵称，留空；卖家身份打开商品页时抓
+    chat_entry: "text=聊一聊"             # 商品页的聊天入口
+    chat_editor: "textarea, [contenteditable='true']"
+    login_marker: "[class*='avatar'], [class*='user-info']"
+
+# ---------- 5. 输出 ----------
+output:
+  dir: "out"
+  log_dir: "logs"
+  formats: ["csv", "html"]

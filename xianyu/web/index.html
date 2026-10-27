@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>闲鱼自动触达 · 控制台</title>
+<style>
+  :root{
+    --bg:#0e1014; --panel:#161a21; --panel2:#1c212a; --line:#272d38;
+    --text:#e7eaf0; --muted:#8c94a6; --accent:#ffcf3f; --accent-dim:#3a3520;
+    --ok:#3ecf8e; --warn:#ffb020; --err:#ff5f5f; --mono:ui-monospace,Consolas,"Cascadia Mono",monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+  .wrap{display:grid;grid-template-columns:420px 1fr;gap:18px;padding:18px;min-height:100vh}
+  @media(max-width:1000px){.wrap{grid-template-columns:1fr}}
+
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px}
+  .hd{display:flex;align-items:center;justify-content:space-between;
+      padding:14px 16px;border-bottom:1px solid var(--line)}
+  .hd h2{margin:0;font-size:14px;font-weight:600;letter-spacing:.3px}
+  .bd{padding:16px}
+
+  label{display:block;font-size:12px;color:var(--muted);margin:0 0 6px}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
+  .row1{display:block;margin-bottom:14px}
+  input,select,textarea{width:100%;background:var(--panel2);color:var(--text);
+    border:1px solid var(--line);border-radius:8px;padding:9px 10px;font-size:13px;
+    font-family:inherit;outline:none}
+  input:focus,select:focus,textarea:focus{border-color:#4a5468}
+  textarea{resize:vertical;min-height:78px;font-size:13px;line-height:1.55}
+  .hint{font-size:11px;color:#6b7387;margin-top:6px}
+
+  .checks{display:flex;flex-wrap:wrap;gap:8px}
+  .chk{display:flex;align-items:center;gap:6px;background:var(--panel2);
+       border:1px solid var(--line);border-radius:20px;padding:6px 12px;
+       font-size:12px;cursor:pointer;user-select:none;color:var(--muted)}
+  .chk input{display:none}
+  .chk.on{border-color:var(--accent);color:var(--accent);background:var(--accent-dim)}
+  .chk .dot{width:6px;height:6px;border-radius:50%;background:#3a4152}
+  .chk.on .dot{background:var(--accent)}
+
+  .btn{border:0;border-radius:9px;padding:11px 18px;font-size:14px;font-weight:600;
+       cursor:pointer;font-family:inherit;transition:.15s}
+  .btn-main{background:var(--accent);color:#181400;width:100%}
+  .btn-main:hover{filter:brightness(1.08)}
+  .btn-main:disabled{background:#2b3140;color:#6b7387;cursor:not-allowed}
+  .btn-stop{background:transparent;border:1px solid var(--err);color:var(--err);
+            padding:7px 14px;font-size:13px}
+  .btn-stop:disabled{opacity:.35;cursor:not-allowed}
+
+  .status{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--muted)}
+  .pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:20px;
+        background:var(--panel2);border:1px solid var(--line);font-size:12px}
+  .live{width:7px;height:7px;border-radius:50%;background:#3a4152}
+  .running .live{background:var(--ok);box-shadow:0 0 0 0 rgba(62,207,142,.6);
+                 animation:pulse 1.6s infinite}
+  @keyframes pulse{to{box-shadow:0 0 0 8px rgba(62,207,142,0)}}
+
+  .log{height:calc(100vh - 420px);min-height:240px;overflow:auto;background:#0b0d11;
+       border-radius:0 0 12px 12px;padding:12px 14px;font-family:var(--mono);font-size:12px;
+       line-height:1.75}
+  .log div{white-space:pre-wrap;word-break:break-all}
+  .log .t{color:#4d5568;margin-right:8px}
+  .log .ERROR{color:var(--err)} .log .WARNING{color:var(--warn)}
+  .log .INFO{color:#c3cad8}
+
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th{text-align:left;color:var(--muted);font-weight:500;padding:8px 10px;
+     border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--panel)}
+  td{padding:9px 10px;border-bottom:1px solid #1e232c;vertical-align:top}
+  tr:hover td{background:#1a1f28}
+  .tag{display:inline-block;padding:2px 8px;border-radius:6px;font-size:11px;font-weight:600}
+  .tag.sent{background:rgba(62,207,142,.14);color:var(--ok)}
+  .tag.skipped{background:rgba(140,148,166,.14);color:var(--muted)}
+  .tag.failed{background:rgba(255,95,95,.14);color:var(--err)}
+  .tag.drafted{background:rgba(255,176,32,.14);color:var(--warn)}
+  .price{color:var(--accent);font-family:var(--mono)}
+  .sub{color:#6b7387;font-size:11px}
+  a{color:#8ab4ff;text-decoration:none} a:hover{text-decoration:underline}
+
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px}
+  .stat{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+  .stat b{display:block;font-size:20px;line-height:1.3}
+  .stat span{font-size:11px;color:var(--muted)}
+  .empty{color:#5a6274;text-align:center;padding:40px 0;font-size:13px}
+  .banner{display:none;margin-bottom:12px;padding:10px 14px;border-radius:9px;font-size:13px}
+  .banner.show{display:block}
+  .banner.err{background:rgba(255,95,95,.1);border:1px solid rgba(255,95,95,.35);color:#ffb3b3}
+  .banner.warn{background:rgba(255,176,32,.08);border:1px solid rgba(255,176,32,.3);color:#ffd88a}
+  .kbd{font-family:var(--mono);background:var(--panel2);border:1px solid var(--line);
+       border-radius:5px;padding:1px 5px;font-size:11px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- ============ 左：条件 ============ -->
+  <div class="card">
+    <div class="hd">
+      <h2>运行条件</h2>
+      <div class="status" id="topStatus">
+        <span class="pill" id="statePill"><i class="live"></i><span id="stateText">空闲</span></span>
+      </div>
+    </div>
+    <div class="bd">
+      <div id="banner" class="banner err"></div>
+
+      <div class="row1">
+        <label>搜索关键词</label>
+        <input id="keyword" placeholder="iPhone 13 128G" value="">
+      </div>
+
+      <div class="row">
+        <div>
+          <label>价格下限 ¥</label>
+          <input id="price_min" type="number" placeholder="不限">
+        </div>
+        <div>
+          <label>价格上限 ¥</label>
+          <input id="price_max" type="number" placeholder="不限">
+        </div>
+      </div>
+      <div class="hint" style="margin:-8px 0 14px">
+        价格由闲鱼自己的输入框填，不是本地过滤——网页上看到几条就是几条。
+      </div>
+
+      <div class="row">
+        <div>
+          <label>排序</label>
+          <select id="sort">
+            <option>综合</option><option>最近活跃</option>
+            <option>距离最近</option><option>信用排序</option>
+          </select>
+        </div>
+        <div>
+          <label>发布时间</label>
+          <select id="time">
+            <option>最新</option><option>1天内</option><option>3天内</option>
+            <option>7天内</option><option>14天内</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="row1">
+        <label>价格方向</label>
+        <select id="order">
+          <option value="">不指定</option>
+          <option>价格从低到高</option>
+          <option>价格从高到低</option>
+        </select>
+      </div>
+
+      <div class="row1">
+        <label>附加筛选</label>
+        <div class="checks" id="checks"></div>
+      </div>
+
+      <div class="row">
+        <div>
+          <label>最多发送（条）</label>
+          <input id="max_send" type="number" value="6" min="1" max="30">
+        </div>
+        <div>
+          <label>最多查看（个）</label>
+          <input id="max_scan" type="number" value="30" min="1" max="200">
+        </div>
+      </div>
+
+      <div class="row1">
+        <label>翻页数</label>
+        <input id="max_pages" type="number" value="1" min="1" max="10">
+        <div class="hint">每翻一页都会重新应用上面的筛选，不会出现「第 2 页没过滤」。</div>
+      </div>
+
+      <div class="row1">
+        <label>发送间隔（秒）</label>
+        <input id="interval_sec" type="number" min="1" step="1" placeholder="留空 = 用 config 的值">
+        <div class="hint" id="intervalHint">
+          两条消息之间的等待（下次开始运行生效）。只影响真发送；试跑按固定快节奏走。
+        </div>
+      </div>
+
+      <div class="row1">
+        <label>话术模板</label>
+        <textarea id="template"></textarea>
+        <div class="hint">可用变量：<span class="kbd">{title}</span> <span class="kbd">{price}</span></div>
+      </div>
+
+      <div class="row1">
+        <label class="chk" id="dedupeWrap" style="display:inline-flex;margin-bottom:10px">
+          <input type="checkbox" id="dedupe_seller" checked><span class="dot"></span>卖家去重：聊过的不再发
+        </label>
+        <div class="hint" id="dedupeHint" style="margin:0 0 14px"></div>
+      </div>
+
+      <div class="row1">
+        <label class="chk" id="dryWrap" style="display:inline-flex;margin-bottom:10px">
+          <input type="checkbox" id="dry_run"><span class="dot"></span>只填不发（试跑观察）
+        </label>
+        <div class="hint" id="dryHint" style="margin:0 0 14px"></div>
+      </div>
+
+      <button class="btn btn-main" id="btnStart">开始运行</button>
+      <div class="hint" style="text-align:center;margin-top:10px" id="modeHint">
+        只有没聊过的卖家才会收到消息；聊过的一律跳过。
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 右：日志 + 结果 ============ -->
+  <div style="display:flex;flex-direction:column;gap:18px;min-width:0">
+
+    <div class="card">
+      <div class="hd">
+        <h2>运行日志 <span class="sub" id="elapsed"></span></h2>
+        <button class="btn btn-stop" id="btnStop" disabled>停止</button>
+      </div>
+      <div class="log" id="log"><div class="empty">等待开始…</div></div>
+    </div>
+
+    <div class="card">
+      <div class="hd">
+        <h2>本次结果 <span class="sub" id="resSub"></span></h2>
+        <a href="/stats" target="_blank" rel="noreferrer"
+           title="累计已触达的卖家与商品统计（每次打开都取最新数据）"
+           style="font-size:12px;color:var(--accent);white-space:nowrap">触达看板 →</a>
+      </div>
+      <div class="bd" style="padding:0">
+        <div class="stats" id="stats" style="margin:14px 16px"></div>
+        <div style="max-height:44vh;overflow:auto">
+          <table>
+            <thead><tr>
+              <th style="width:78px">状态</th><th>商品</th>
+              <th style="width:82px">价格</th><th style="width:140px">卖家</th>
+              <th style="width:64px">地区</th>
+            </tr></thead>
+            <tbody id="rows"><tr><td colspan="5"><div class="empty">还没有结果</div></td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<script>
+const CHECKS = ["个人闲置","包邮","验货宝","验号担保","全新","严选","转卖","超赞鱼小铺"];
+const $ = id => document.getElementById(id);
+let timer = null;
+// 试跑节奏，/api/config 回来后用 config.yaml 的值覆盖。
+// 必须声明在 init IIFE 之前：syncDry() 在初始化阶段就会被调用，晚一步就是 TDZ 报错。
+let HOLD = 2, PLO = 3, PHI = 6;
+// 真发模式的间隔，同样从 config.yaml 读——页面写死数字的话，
+// 改配置之后提示就和实际行为对不上了
+let ILO = 10, IHI = 10;
+
+// ---------- 初始化 ----------
+(function initChecks(){
+  $("checks").innerHTML = CHECKS.map(c =>
+    `<label class="chk" data-c="${c}"><input type="checkbox" value="${c}"><span class="dot"></span>${c}</label>`
+  ).join("");
+  $("checks").addEventListener("click", e => {
+    const l = e.target.closest(".chk");
+    if (l){ e.preventDefault(); const i = l.querySelector("input"); i.checked = !i.checked;
+            l.classList.toggle("on", i.checked); }
+  });
+  $("dryWrap").addEventListener("click", e => {
+    e.preventDefault();
+    const i = $("dry_run"); i.checked = !i.checked;
+    $("dryWrap").classList.toggle("on", i.checked);
+    syncDry();
+  });
+  $("dedupeWrap").addEventListener("click", e => {
+    e.preventDefault();
+    const i = $("dedupe_seller"); i.checked = !i.checked;
+    syncDedupe();
+  });
+  syncDedupe();
+  syncDry();
+  // 输入时就告诉用户「这一填写下去会变成什么节奏」，不用等跑起来才发现
+  $("interval_sec").addEventListener("input", () => {
+    const v = $("interval_sec").value.trim();
+    $("intervalHint").textContent = v
+      ? `每条之间固定等 ${v} 秒（只影响真发送，下次开始运行生效）。`
+      : `留空 = 用 config.yaml 的 ${ILO === IHI ? ILO : ILO + "–" + IHI} 秒。只影响真发送，试跑不受影响。`;
+  });
+})();
+
+// 试跑开关说清楚「到底做了什么」：填进去、停留、返回、不发送
+function syncDry(){
+  const on = $("dry_run").checked;
+  $("dryWrap").classList.toggle("on", on);
+  $("dryHint").textContent = on
+    ? `填完话术后停留 ${HOLD} 秒便于观察，然后自动关掉聊天页、进下一条；两条之间 ${PLO}–${PHI} 秒。全程不点「发 送」。` +
+      " 想看连续不断的填充过程，把上面的「卖家去重」也关掉——否则命中已聊过的卖家会直接跳过。"
+    : `关闭时按真实节奏走：填完立即点发送，两条之间等 ${ILO === IHI ? ILO : ILO + "–" + IHI} 秒。`;
+  $("dryHint").style.color = on ? "var(--warn)" : "";
+  $("modeHint").textContent = on
+    ? "试跑：会打开真实聊天页并输入话术，但一条都不会发出去。"
+    : ($("dedupe_seller").checked
+        ? "只有没聊过的卖家才会收到消息；聊过的一律跳过。"
+        : "⚠ 卖家去重已关闭，同一个卖家的多个商品都会收到消息。");
+  $("modeHint").style.color = (on || $("dedupe_seller").checked) ? "" : "var(--warn)";
+}
+
+// 开关状态直接写成人话，避免「勾着/不勾到底什么意思」要靠猜
+function syncDedupe(){
+  const on = $("dedupe_seller").checked;
+  $("dedupeWrap").classList.toggle("on", on);
+  $("dedupeHint").textContent = on
+    ? "同一个卖家只打扰一次：命中历史会话（含 sync-im 导入的）就跳过。"
+    : "不查卖家，只按商品走：同一个卖家的多个商品会分别打招呼。同一件商品仍不会发第二次。";
+  // modeHint 一句话同时受「试跑」和「去重」两个开关影响，统一由 syncDry 决定
+  syncDry();
+}
+
+fetch("/api/config").then(r => r.json()).then(d => {
+  if (d.template) $("template").value = d.template.trim();
+  const f = (d.auto && d.auto.filters) || {};
+  if (d.auto){
+    $("max_send").value = d.auto.max_send ?? 6;
+    $("max_scan").value = d.auto.max_scan ?? 30;
+    $("max_pages").value = d.auto.max_pages ?? 1;
+    $("dedupe_seller").checked = d.auto.dedupe_seller !== false;
+    HOLD = d.auto.draft_hold_sec ?? 2;
+    PLO = d.auto.preview_min_interval_sec ?? 3;
+    PHI = d.auto.preview_max_interval_sec ?? 6;
+    ILO = d.auto.min_interval_sec ?? 10;
+    IHI = d.auto.max_interval_sec ?? 10;
+    // 发送间隔输入框：config 里 min==max 就直接填进去，否则留空、
+    // 用 placeholder 提示「不填时的区间」。这样「框里的值 = 实际生效值」，
+    // 不会出现「框里写 10、实际按 20 跑」的错觉。
+    const defIv = ILO === IHI ? String(ILO) : "";
+    $("interval_sec").value = defIv;
+    $("interval_sec").placeholder = ILO === IHI ? String(ILO) : `${ILO}–${IHI}`;
+    $("intervalHint").textContent = `两条消息之间的等待（下次开始运行生效）。留空 = 用 config.yaml 的 ${
+      ILO === IHI ? ILO : ILO + "–" + IHI} 秒；填了就以这个数为准。只影响真发送，试跑不受影响。`;
+    syncDedupe();
+    syncDry();
+  }
+  if (f.sort) $("sort").value = f.sort;
+  if (f.time) $("time").value = f.time;
+  if (f.order) $("order").value = f.order;
+  if (Array.isArray(f.price)){
+    if (f.price[0]) $("price_min").value = f.price[0];
+    if (f.price[1]) $("price_max").value = f.price[1];
+  }
+  if (!d.ack) banner("config.yaml 里 auto_send_ack 不是 true，真发送会被拒绝。可先勾「只填不发」。", "warn");
+}).catch(()=>{});
+
+function banner(msg, kind){
+  const b = $("banner");
+  b.textContent = msg;
+  b.className = "banner show " + (kind || "err");
+}
+function clearBanner(){ $("banner").className = "banner"; }
+
+// ---------- 启动 / 停止 ----------
+$("btnStart").onclick = async () => {
+  clearBanner();
+  const kw = $("keyword").value.trim();
+  if (!kw) return banner("请先填关键词");
+
+  const payload = {
+    keyword: kw,
+    price_min: $("price_min").value,
+    price_max: $("price_max").value,
+    sort: $("sort").value,
+    time: $("time").value,
+    order: $("order").value,
+    checks: [...document.querySelectorAll("#checks input:checked")].map(i => i.value),
+    max_send: +$("max_send").value || 6,
+    max_scan: +$("max_scan").value || 30,
+    max_pages: +$("max_pages").value || 1,
+    template: $("template").value,
+    interval_sec: $("interval_sec").value,
+    dry_run: $("dry_run").checked,
+    dedupe_seller: $("dedupe_seller").checked,
+  };
+  const r = await fetch("/api/start", {method:"POST", headers:{"Content-Type":"application/json"},
+                                       body: JSON.stringify(payload)});
+  const d = await r.json();
+  if (!d.ok) return banner(d.error || "启动失败");
+
+  $("log").innerHTML = "";
+  lastSig = "";
+  $("rows").innerHTML = `<tr><td colspan="5"><div class="empty">运行中…</div></td></tr>`;
+  $("stats").innerHTML = "";
+  $("btnStart").disabled = true;
+  $("btnStop").disabled = false;
+  document.body.classList.add("running");
+  startPoll();
+};
+
+$("btnStop").onclick = async () => {
+  $("btnStop").disabled = true;
+  await fetch("/api/stop", {method:"POST"});
+};
+
+// ---------- 轮询 ----------
+function startPoll(){
+  if (timer) clearInterval(timer);
+  timer = setInterval(poll, 1000);
+  poll();
+}
+async function poll(){
+  let d;
+  try { d = await (await fetch("/api/status")).json(); } catch(e){ return; }
+
+  // 状态
+  $("stateText").textContent = d.running ? "运行中" : (d.result ? "已完成" : "空闲");
+  $("statePill").classList.toggle("running", d.running);
+  $("elapsed").textContent = d.running ? `已跑 ${d.elapsed}s` : "";
+  document.body.classList.toggle("running", d.running);
+
+  // 日志
+  if (d.logs && d.logs.length){
+    const box = $("log");
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+    box.innerHTML = d.logs.map(l =>
+      `<div class="${l.lv}"><span class="t">${l.t}</span>${esc(l.msg)}</div>`).join("");
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  // 结果：流式模式下每处理一条都会推回来，所以这里要支持「边跑边渲染」
+  if (d.result) render(d.result);
+  if (d.error) banner(d.error);
+  if (!d.running){
+    $("btnStart").disabled = false;
+    $("btnStop").disabled = true;
+    if (timer){ clearInterval(timer); timer = null; }
+  }
+}
+
+function esc(s){ return String(s ?? "").replace(/[&<>"]/g, c =>
+  ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+const TAG = {sent:"已发送", drafted:"已填未发", skipped:"已聊过", failed:"失败"};
+function render(result){
+  const s = result.summary || {};
+  const partial = !!result.partial;
+  $("resSub").textContent = partial
+    ? `运行中 · 已看 ${s["扫描"] ?? 0} 个`
+    : (s["停止原因"] ? `结束：${s["停止原因"]}` : "");
+
+  const cells = [
+    ["已查看", s["扫描"] ?? 0],
+    ["已发送", s["已发送"] ?? 0],
+    ["聊过跳过", s["已聊过跳过"] ?? 0],
+    ["失败", s["发送失败"] ?? 0],
+  ];
+  if ((s["已填话术"] ?? 0) > 0) cells[1] = ["已填未发", s["已填话术"]];
+  $("stats").innerHTML = cells.map(([k,v]) =>
+    `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join("");
+
+  const rows = (result.rows || []).slice().reverse();   // 最新的在最上面
+  if (!rows.length){
+    $("rows").innerHTML = `<tr><td colspan="5"><div class="empty">${
+      partial ? "正在滚动搜索结果…" : "没有处理任何商品"}</div></td></tr>`;
+    return;
+  }
+  // 只在条数变化时重建，避免每秒轮询把表格反复重绘（滚动位置会跳）
+  const sig = rows.length + ":" + rows.map(r => r.item_id + r.status).join("|");
+  if (sig === lastSig) return;
+  lastSig = sig;
+  $("rows").innerHTML = rows.map(r => `
+    <tr>
+      <td><span class="tag ${esc(r.status)}">${TAG[r.status] || esc(r.status)}</span></td>
+      <td><a href="${esc(r.url)}" target="_blank" rel="noreferrer">${esc((r.title||"").slice(0,52))}</a>
+          <div class="sub">${esc(r.reason||"")}</div></td>
+      <td class="price">${r.price ? "¥" + r.price : "-"}</td>
+      <td>${esc(r.seller_name || r.seller_key || "-")}
+          <div class="sub">${esc(r.seller_sold ? "卖出 " + r.seller_sold : "")}</div></td>
+      <td>${esc(r.region || "-")}</td>
+    </tr>`).join("");
+}
+let lastSig = "";
+</script>
+</body>
+</html>

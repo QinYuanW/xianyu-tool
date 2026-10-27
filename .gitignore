@@ -1,0 +1,33 @@
+# ---- 依赖与构建产物 ----
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# ---- 本机运行时数据（绝不入库）----
+# .state 里有登录态 profile、SQLite 库、Chrome 调试目录
+.state/
+# logs 是文本日志 + events.jsonl
+logs/
+# out 是报告、看板、CSV、截图
+out/
+*.db
+*.db-wal
+*.db-shm
+
+# ---- 个人配置（用 config.example.yaml 作模板）----
+config.yaml
+
+# ---- 密钥 / 环境变量 ----
+.env
+.env.*
+*.key
+*_key.txt
+
+# ---- 工具本地数据 ----
+.workbuddy/
+
+# ---- 系统垃圾 ----
+.DS_Store
+Thumbs.db
+desktop.ini

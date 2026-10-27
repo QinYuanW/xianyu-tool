@@ -1,0 +1,356 @@
+"""全自动流水线：搜索 → 应用前端筛选 → 边滚边处理 → 按卖家查重 → 直接发送。
+
+与 `collect` + `run` 的区别（这是用户明确要的另一种模式）：
+  collect : 先过全套本地规则（价格/必含/排除/地区），只对通过的翻详情页，不发送
+  run     : 在 collect 的结果上，逐条填话术，停下等人敲回车才算发送
+  auto    : 不预先筛商品。搜索结果边滚边处理，判定是「这个卖家聊过没有」，
+            没聊过就发，发完立刻记库。筛选交给闲鱼自己的筛选控件（uifilter）。
+
+流式（边滚边处理）而不是先爬整页：
+  列表页留在标签页 A 不动，逐条处理在标签页 B 进行。人能看到列表停在哪、
+  另一个标签页在一条条点进去。先爬整页的问题不只是慢——整页数组一旦落地，
+  处理到第 20 条时那条商品可能已经下架/改价，而我们拿的是十几分钟前的快照。
+  代价是拿不到总数，进度只能显示「已看 N 条」。
+
+卖家去重开关（task.dedupe_seller）：
+  开：同一个卖家只打扰一次，命中历史会话就跳过（默认）
+  关：只按商品走，同一个卖家多个商品会分别打招呼。
+      「只找商品不管人是否重复」的场景用这个。注意关掉后唯一的防重复只剩
+      商品级 handled——同一件商品仍然不会被发第二次。
+
+安全边界（不是技术限制，是刻意保留）：
+  - 单次/当日配额照旧生效，默认只发几条
+  - 每条之间随机长间隔，遇到风控立刻整体停止，不重试
+  - 卖家查重以 userId 为键，昵称只用于展示
+  - 已发送必须通过「输入框清空 + 消息区出现原文」双校验，校验不过就记失败，不猜
+"""
+from __future__ import annotations
+
+import logging
+import random
+import time
+from dataclasses import dataclass, field
+from typing import Callable
+
+from . import message
+from .browser import BlockedError, Session
+from .config import Config
+from .logger import ev
+from .ratelimit import Pacer
+from .store import Store
+
+
+@dataclass
+class Task:
+    """一次自动运行的全部参数，由前端表单或 CLI 参数构造。"""
+
+    keyword: str
+    filters: dict = field(default_factory=dict)
+    max_send: int = 10          # 本次最多发出几条
+    max_scan: int = 30          # 本次最多查看几个商品（防止空转翻到底）
+    max_pages: int = 1          # 翻几页
+    template: str = ""          # 空 = 用 config 里的默认话术
+    dry_run: bool = False       # 只填不发
+    dedupe_seller: bool = True  # 卖家去重：聊过的不再发
+    # 试跑时填完话术在聊天页停留几秒再返回。人要在浏览器里看清「填进去了、
+    # 但没发出去」，0.2 秒一闪而过等于没演示。仅 dry_run 生效。
+    hold_sec: float | None = None
+    # 两条消息之间的固定等待秒数（控制台表单/--interval）。None = 用 config 的区间。
+    # 只影响真发，试跑仍走 preview_* 那组快节奏。
+    interval_sec: float | None = None
+
+
+class Stopper:
+    """前端「停止」按钮和 Ctrl+C 共用的开关。"""
+
+    def __init__(self):
+        self._stop = False
+
+    def stop(self) -> None:
+        self._stop = True
+
+    @property
+    def stopped(self) -> bool:
+        return self._stop
+
+    def sleep(self, seconds: float) -> bool:
+        """可中断等待。返回 False 表示等待期间被叫停。"""
+        end = time.monotonic() + max(0.0, seconds)
+        while time.monotonic() < end:
+            if self._stop:
+                return False
+            time.sleep(min(end - time.monotonic(), 0.4))
+        return not self._stop
+
+
+def _handled_items(store: Store) -> set[str]:
+    """已经处理过的商品：发过、人工跳过、卖家聊过被跳，都不再重复进。"""
+    try:
+        cur = store.conn.execute(
+            "SELECT item_id FROM items WHERE status IN "
+            "('contacted','skipped','sent','auto_sent')")
+        return {r["item_id"] for r in cur.fetchall()}
+    except Exception:
+        return set()
+
+
+def _contacted_sellers(store: Store) -> set[str]:
+    try:
+        cur = store.conn.execute("SELECT seller_key FROM sellers WHERE contact_cnt > 0")
+        return {r["seller_key"] for r in cur.fetchall()}
+    except Exception:
+        return set()
+
+
+def _interval(cfg: Config, dry_run: bool = False,
+              override: float | None = None) -> tuple[float, float]:
+    """auto 模式用自己的短间隔（默认 10s），和 run 的人工确认节奏分开配。
+
+    为什么不复用 outreach.min/max_interval_sec：那组是「人在浏览器前面守着、
+    每条都要敲回车」的节奏（45–120s），拿来做无人值守会慢到没意义；
+    但也不能没有，连发 10 条无间隔等于自报机器。
+    min 和 max 写成同一个数就是固定间隔（当前 config 就是 10/10），
+    日志会直接显示「等待 10s 后处理下一条」。
+
+    只填不发（试跑）时走另一组更短的 interval：这时候一个请求都没发出去，
+    没有风控可言，长停顿只会让人以为程序卡住了。观察代码怎么点、
+    怎么填才是这一轮的目的。
+
+    override 来自控制台表单/CLI 的「发送间隔」。它只作用于真发——
+    试跑本来就不发消息，套用发送间隔没有意义，反而会把观察节奏拖慢。
+    给了值就固定等待这么多秒（lo == hi），不给才回落到 config 的区间。
+    """
+    a = cfg.auto or {}
+    if dry_run:
+        lo = float(a.get("preview_min_interval_sec") or 3)
+        hi = max(lo, float(a.get("preview_max_interval_sec") or 6))
+        return lo, hi
+    if override is not None:
+        v = max(0.0, float(override))
+        return v, v
+    lo = float(a.get("min_interval_sec") or 10)
+    hi = max(lo, float(a.get("max_interval_sec") or 10))
+    return lo, hi
+
+
+def _hold(cfg: Config, task: "Task") -> float:
+    """试跑时填完话术的停留秒数。"""
+    if task.hold_sec is not None:
+        return max(0.0, float(task.hold_sec))
+    return max(0.0, float((cfg.auto or {}).get("draft_hold_sec") or 0))
+
+
+def run(
+    cfg: Config,
+    sess: Session,
+    store: Store,
+    log,
+    task: Task,
+    stopper: Stopper | None = None,
+    progress: Callable[[dict], None] | None = None,
+    records: list[dict] | None = None,
+) -> dict:
+    """跑一轮自动流水线。
+
+    records 传入一个 list 时，会把每个处理过的商品追加进去（用于导出报告）。
+    前端也靠它显示「刚发的这几条」——流式模式下这张表是边跑边长的。
+    """
+    stopper = stopper or Stopper()
+    out: list[dict] = records if records is not None else []
+    res = {"扫描": 0, "已聊过跳过": 0, "已发送": 0, "发送失败": 0,
+           "已填话术": 0, "历史已处理": 0, "停止原因": ""}
+
+    template = task.template or cfg.outreach["message_template"]
+    signature = cfg.outreach.get("signature", "")
+
+    # 卖家去重关掉时，直接给空集：open_chat_and_draft 就永远不会返回
+    # seller_already_contacted。这里不留着集合并加个开关判断，是因为
+    # 那个函数只认「集合里有没有」，空集是最不容易出错的表达。
+    contacted = _contacted_sellers(store) if task.dedupe_seller else set()
+    handled = _handled_items(store)
+    pacer = Pacer(cfg.outreach, store.count_today("confirmed"), log)
+    lo, hi = _interval(cfg, dry_run=task.dry_run, override=task.interval_sec)
+    hold = _hold(cfg, task)
+    sent_this_run = 0
+    n_seen = 0          # 跨页累计「已查看」条数，用来对照 max_scan
+
+    ev(log, "auto_start",
+       f"自动模式启动：关键词「{task.keyword}」，筛选 {task.filters or '无'}，"
+       f"最多发 {task.max_send} 条，{task.dry_run and '只填不发' or '真发'}，"
+       f"卖家去重 {'开' if task.dedupe_seller else '关'}",
+       keyword=task.keyword, filters=task.filters,
+       max_send=task.max_send, dedupe_seller=task.dedupe_seller)
+    if not task.dry_run:
+        src = "表单/命令行指定" if task.interval_sec is not None else "config.yaml"
+        ev(log, "auto_pace",
+           f"发送间隔 {lo:.0f}s（来源：{src}），"
+           f"{'固定值' if lo == hi else '随机区间'}")
+    if task.dry_run:
+        ev(log, "auto_preview",
+           f"试跑模式：填完话术停留 {hold:.1f}s 让你看清，然后自动返回列表、进下一条；"
+           f"两条之间 {lo:.0f}–{hi:.0f}s。全程不会点「发 送」。")
+
+    def _tick(**kw) -> None:
+        if progress:
+            progress({**res, **kw})
+
+    # 列表页和工作页分开：列表页负责「滚」，工作页负责「点进去」。
+    # 顺序不能反——先拿到列表页（非接管模式下它是 ctx.pages[0]），再开工作页。
+    list_page = sess.page
+    work_page = sess.open_work_tab()
+    ev(log, "tabs_split",
+       "已分标签页：一个停在搜索结果，一个负责逐条点进去（你可以同时看到两边）")
+
+    stop_all = False
+    try:
+        for page_no in range(1, max(1, int(task.max_pages)) + 1):
+            if stopper.stopped:
+                res["停止原因"] = "用户停止"
+                break
+
+            # max_items 放一点余量：滚动过程中会看到重复/已处理的，
+            # 卡死在 max_scan 上会导致「看了 30 个但一个都没发」。
+            gen = sess.iter_search(task.keyword, page_no, task.filters,
+                                   max_items=int(task.max_scan) * 3 + 10)
+            try:
+                for it in gen:
+                    if stopper.stopped:
+                        res["停止原因"] = "用户停止"
+                        stop_all = True
+                        break
+
+                    # ---- 配额：先看，满了就没必要再开页面 ----
+                    allowed, why = pacer.can_proceed()
+                    if not allowed:
+                        ev(log, "quota_stop", f"停止：{why}")
+                        res["停止原因"] = why
+                        stop_all = True
+                        break
+                    if sent_this_run >= int(task.max_send):
+                        ev(log, "auto_limit", f"已达本次上限 {task.max_send} 条")
+                        res["停止原因"] = f"已达本次上限 {task.max_send}"
+                        stop_all = True
+                        break
+                    if n_seen >= int(task.max_scan):
+                        ev(log, "auto_scan_limit", f"已查看 {task.max_scan} 个商品，停止")
+                        res["停止原因"] = f"已查看 {task.max_scan} 个商品"
+                        stop_all = True
+                        break
+
+                    iid = it.get("item_id") or ""
+                    n_seen += 1
+                    res["扫描"] = n_seen
+                    _tick(i=n_seen, page=page_no, item=iid,
+                          title=(it.get("title") or "")[:40], price=it.get("price"))
+
+                    if iid and iid in handled:
+                        res["历史已处理"] += 1
+                        ev(log, "auto_skip_item", f"商品 {iid} 之前处理过，跳过")
+                        continue
+
+                    # ---- 节奏：第一条不等待，之后随机长间隔 ----
+                    if sent_this_run > 0 or n_seen > 1:
+                        delay = random.uniform(lo, hi)
+                        ev(log, "pace_wait", f"等待 {delay:.0f}s 后处理下一条")
+                        _tick(i=n_seen, page=page_no, wait=int(delay))
+                        if not stopper.sleep(delay):
+                            res["停止原因"] = "用户停止"
+                            stop_all = True
+                            break
+
+                    draft = message.render(template, it, signature)
+                    tag = "failed"
+
+                    before = set(sess.ctx.pages) if sess.ctx else set()
+                    try:
+                        ok, detail = sess.open_chat_and_draft(
+                            it, draft, contacted, send=not task.dry_run,
+                            hold=hold)
+                    except BlockedError as e:
+                        ev(log, "blocked", f"被风控拦住：{e}", level=40)
+                        res["停止原因"] = "被风控拦截"
+                        raise
+                    except Exception as e:  # noqa: BLE001
+                        ok, detail = False, f"error:{type(e).__name__}:{str(e)[:80]}"
+                    finally:
+                        # 聊天页用一条关一条。流式模式下列表页和工作页都在
+                        # pages[1] 之后，不能用 pages[1:] 一刀切。
+                        sess.close_new_pages(before)
+
+                    sel_key = it.get("seller_key") or ""
+
+                    if ok and detail.startswith("sent"):
+                        store.bump_seller(sel_key, it.get("seller_name", ""))
+                        # 去重关掉时绝不能往 contacted 里加，
+                        # 否则同一次运行里第二个同卖家商品就会被自己拦下
+                        if task.dedupe_seller and sel_key:
+                            contacted.add(sel_key)
+                        store.set_item_status(iid, "contacted", "auto_sent")
+                        store.log_action(iid, sel_key, "auto_sent", True, detail)
+                        pacer.record()
+                        sent_this_run += 1
+                        res["已发送"] += 1
+                        tag = "sent"
+                        ev(log, "auto_sent",
+                           f"已发送 → {it.get('seller_name') or sel_key}｜"
+                           f"{it.get('title','')[:26]}",
+                           item=iid, seller=sel_key)
+                    elif ok and detail.startswith("drafted"):
+                        # dry_run：只填不发，但别记成已联系，否则下次会误跳过。
+                        # 这里也要计进 sent_this_run，否则 --limit 在 dry-run 下完全失效
+                        # （实测填了 3 条才停，--limit 1 形同虚设）。
+                        store.set_item_status(iid, "drafted", "dry_run")
+                        store.log_action(iid, sel_key, "draft_only", True, detail)
+                        sent_this_run += 1
+                        res["已填话术"] += 1
+                        tag = "drafted"
+                        ev(log, "auto_drafted",
+                           f"已填话术（未发送，停留 {hold:.1f}s 后已返回列表）｜"
+                           f"{it.get('title','')[:26]}")
+                    elif detail == "seller_already_contacted":
+                        store.set_item_status(iid, "skipped", detail)
+                        store.log_action(iid, sel_key, "skipped", True, detail)
+                        res["已聊过跳过"] += 1
+                        tag = "skipped"
+                        ev(log, "auto_skip_seller",
+                           f"卖家 {it.get('seller_name') or sel_key} 之前聊过，跳过")
+                    else:
+                        res["发送失败"] += 1
+                        store.set_item_status(iid, "failed", detail)
+                        store.log_action(iid, sel_key, "failed", False, detail)
+                        ev(log, "auto_fail",
+                           f"失败：{detail}（{it.get('title','')[:20]}）",
+                           level=logging.WARNING, item=iid)
+
+                    out.append({
+                        "keyword": task.keyword,
+                        "item_id": iid,
+                        "title": it.get("title", ""),
+                        "price": it.get("price"),
+                        "region": it.get("region", ""),
+                        "want": it.get("want", ""),
+                        "seller_name": it.get("seller_name", ""),
+                        "seller_key": sel_key,
+                        "seller_sold": it.get("seller_sold", ""),
+                        "seller_rate": it.get("seller_rate", ""),
+                        "status": tag,
+                        "reason": detail,
+                        "draft": draft,
+                        "url": it.get("url", ""),
+                    })
+                    # 每处理完一条就把结果推给前端，表格才能边跑边长
+                    _tick(i=n_seen, page=page_no, item=iid, done=tag)
+            finally:
+                # 提前 break 时把生成器关掉，别让它挂在 yield 上占着页面
+                try:
+                    gen.close()
+                except Exception:
+                    pass
+
+            if stop_all or stopper.stopped:
+                break
+    finally:
+        sess.close_work_tab()
+
+    ev(log, "auto_done", "自动模式结束", **{k: str(v) for k, v in res.items()})
+    return res
