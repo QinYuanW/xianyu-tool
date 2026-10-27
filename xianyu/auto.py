@@ -174,6 +174,14 @@ def run(
     sent_this_run = 0
     n_seen = 0          # 跨页累计「已查看」条数，用来对照 max_scan
 
+    # 连续失败熔断。安全验证有两种形态：能认出来的（抛 BlockedError 立刻停）
+    # 和认不出来的（页面变了、被降级成一个没有输入框的页面）。后者如果只记账
+    # 不停手，就会一条接一条地白点下去——实测 8 次全灭还在跑，既浪费时间，
+    # 也在持续给风控喂料。所以同一类失败连着撞几次就收手，交给人去看。
+    fail_limit = max(1, int((cfg.auto or {}).get("max_consecutive_fail", 3)))
+    fail_streak = 0
+    fail_last = ""
+
     ev(log, "auto_start",
        f"自动模式启动：关键词「{task.keyword}」，筛选 {task.filters or '无'}，"
        f"最多发 {task.max_send} 条，{task.dry_run and '只填不发' or '真发'}，"
@@ -262,12 +270,21 @@ def run(
                     tag = "failed"
 
                     before = set(sess.ctx.pages) if sess.ctx else set()
+                    blocked_here = False
                     try:
                         ok, detail = sess.open_chat_and_draft(
                             it, draft, contacted, send=not task.dry_run,
                             hold=hold)
                     except BlockedError as e:
+                        # 被拦的聊天页**故意不关**：验证浮层就在那个页面上，
+                        # 关掉等于把「你去拖一下滑块」的唯一入口也关了，
+                        # 用户还得自己重新点开商品找回来。留着它，人可以直接拖。
+                        blocked_here = True
                         ev(log, "blocked", f"被风控拦住：{e}", level=40)
+                        ev(log, "blocked_page_kept",
+                           "被拦的聊天页已保留（没关），可直接在那个窗口拖动滑块完成验证；"
+                           "过完等 15~30 分钟再重跑，让风控先冷下来",
+                           level=logging.ERROR)
                         res["停止原因"] = "被风控拦截"
                         raise
                     except Exception as e:  # noqa: BLE001
@@ -275,7 +292,8 @@ def run(
                     finally:
                         # 聊天页用一条关一条。流式模式下列表页和工作页都在
                         # pages[1] 之后，不能用 pages[1:] 一刀切。
-                        sess.close_new_pages(before)
+                        if not blocked_here:
+                            sess.close_new_pages(before)
 
                     sel_key = it.get("seller_key") or ""
 
@@ -291,6 +309,7 @@ def run(
                         sent_this_run += 1
                         res["已发送"] += 1
                         tag = "sent"
+                        fail_streak = 0      # 真发成功 = 聊天页链路是通的
                         ev(log, "auto_sent",
                            f"已发送 → {it.get('seller_name') or sel_key}｜"
                            f"{it.get('title','')[:26]}",
@@ -304,6 +323,7 @@ def run(
                         sent_this_run += 1
                         res["已填话术"] += 1
                         tag = "drafted"
+                        fail_streak = 0      # 话术填进去了，说明输入框是找得到的
                         ev(log, "auto_drafted",
                            f"已填话术（未发送，停留 {hold:.1f}s 后已返回列表）｜"
                            f"{it.get('title','')[:26]}")
@@ -314,6 +334,9 @@ def run(
                         tag = "skipped"
                         ev(log, "auto_skip_seller",
                            f"卖家 {it.get('seller_name') or sel_key} 之前聊过，跳过")
+                        # 刻意不重置 fail_streak：跳过根本没碰聊天页，
+                        # 对「聊天页还正不正常」零信息量。若让它重置，
+                        # 「失败-跳过-失败-跳过」就会永远攒不到熔断阈值。
                     else:
                         res["发送失败"] += 1
                         store.set_item_status(iid, "failed", detail)
@@ -321,6 +344,18 @@ def run(
                         ev(log, "auto_fail",
                            f"失败：{detail}（{it.get('title','')[:20]}）",
                            level=logging.WARNING, item=iid)
+                        fail_streak = fail_streak + 1 if detail == fail_last else 1
+                        fail_last = detail
+                        if fail_streak >= fail_limit:
+                            res["停止原因"] = (
+                                f"连续 {fail_streak} 次同类失败（{detail}），已自动停止")
+                            ev(log, "auto_circuit_break",
+                               f"连续 {fail_streak} 次都是 {detail}，停下来别继续撞了。"
+                               f"常见原因：聊天页弹了安全验证、闲鱼改了聊天页结构、"
+                               f"或「聊一聊」不再开新标签页。"
+                               f"现场已存到 logs/chat_fail_*.png/.json，看一眼再继续。",
+                               level=logging.ERROR, detail=detail)
+                            stop_all = True
 
                     out.append({
                         "keyword": task.keyword,
@@ -340,6 +375,10 @@ def run(
                     })
                     # 每处理完一条就把结果推给前端，表格才能边跑边长
                     _tick(i=n_seen, page=page_no, item=iid, done=tag)
+                    # 熔断在这里生效：这条的流水和报告行都已经落下了，
+                    # 现在退出不会丢掉「失败原因」这条证据。
+                    if stop_all:
+                        break
             finally:
                 # 提前 break 时把生成器关掉，别让它挂在 yield 上占着页面
                 try:

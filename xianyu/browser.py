@@ -67,13 +67,35 @@ BLOCK_JS = r"""
     if (shown) { hitDom = s; break; }
   }
 
+  // 阿里系的验证墙（punish / _____tmd_____）常常是整页塞进一个跨域 iframe，
+  // 父页面既读不到它的 DOM，body.innerText 也可能是空的或仍是原页面文案。
+  // 这种情况只能看 iframe 自己的 src，并且必须确认它真的显示出来了——
+  // 站点常年挂着一个隐藏的验证 iframe，不判可见就会把正常页面全判成被拦。
+  let hitFrame = '';
+  for (const f of document.querySelectorAll('iframe')) {
+    const src = String(f.src || '');
+    if (!/punish|_____tmd_____|captcha|baxia|verify|security/i.test(src)) continue;
+    const st = getComputedStyle(f);
+    const r = f.getBoundingClientRect();
+    const shown = st.display !== 'none' && st.visibility !== 'hidden'
+                  && parseFloat(st.opacity || '1') > 0.1
+                  && r.width > 160 && r.height > 120;
+    if (shown) { hitFrame = src.slice(0, 120); break; }
+  }
+
+  const title = document.title || '';
+  const hitTitle = /验证|拦截|访问异常|安全中心|punish/i.test(title);
+
   const body = (document.body && document.body.innerText || '').slice(0, 3000);
-  const hitText = /(滑动|拖动|按住).{0,8}(验证|滑块)|请完成.{0,6}验证|访问.{0,4}频繁|操作.{0,4}频繁|安全验证|人机验证/.test(body);
+  const hitText = /(滑动|拖动|按住).{0,8}(验证|滑块)|请完成.{0,6}验证|访问.{0,4}频繁|操作.{0,4}频繁|安全验证|人机验证|请稍后再试|点击.{0,6}验证/.test(body);
 
   return {
     url,
+    title,
     hitUrl,
     hitDom,
+    hitFrame,
+    hitTitle,
     hitText,
     sample: body.replace(/\s+/g, ' ').slice(0, 160)
   };
@@ -680,12 +702,17 @@ class Session:
             return  # 页面正在导航/关闭时的瞬时异常，不据此判定被拦
         if not info:
             return
-        if info.get("hitUrl") or info.get("hitDom") or info.get("hitText"):
+        if (info.get("hitUrl") or info.get("hitDom") or info.get("hitFrame")
+                or info.get("hitTitle") or info.get("hitText")):
             why = []
             if info.get("hitUrl"):
                 why.append("URL 跳转到验证页")
             if info.get("hitDom"):
                 why.append(f"出现滑块容器 {info['hitDom']}")
+            if info.get("hitFrame"):
+                why.append(f"出现验证 iframe {info['hitFrame'][:60]}")
+            if info.get("hitTitle"):
+                why.append(f"页面标题为「{info['title'][:30]}」")
             if info.get("hitText"):
                 why.append("正文出现验证话术")
             ev(self.log, "blocked",
@@ -1227,6 +1254,21 @@ class Session:
             target = new_page or p
             target.wait_for_timeout(random.randint(1200, 2000))
 
+            # 点「聊一聊」是这一轮里最容易踩线的动作：短时间里反复开聊天页，
+            # 闲鱼会把验证墙弹在**聊天页**上（商品页和搜索页反而是干净的）。
+            # 之前只在商品页查过风控，于是验证页被当成「找不到输入框」，
+            # 程序既不报被拦也不停手，一条接一条白点 8 次，等于把风控喂得更饱。
+            if new_page is not None:
+                self._check_chat_block(target, f"聊天页 {item.get('item_id')}", item)
+
+            # 没开出新标签页，多半是「聊一聊」根本不是开新页的形态（或者点了没反应）。
+            # 这种情况在商品页上找聊天输入框必然落空，如实报出来比报错成
+            # chat_editor_not_found 更能指向真正的原因。
+            if new_page is None:
+                ev(self.log, "chat_page_missing",
+                   f"点开「聊一聊」后没有新标签页，仍在 {target.url[:80]}",
+                   level=logging.WARNING, item=item.get("item_id"))
+
             # 聊天页也能补抓一次卖家档案（商品页偶尔是纯图墙/未渲染完，抓不到）
             if not item.get("seller_key") or not item.get("seller_name"):
                 info2 = self.seller_info(target)
@@ -1260,7 +1302,12 @@ class Session:
                 except Exception:
                     continue
             if editor is None:
-                return False, "chat_editor_not_found"
+                # 再查一次风控：验证页有时比输入框晚一步出现，
+                # 上面那次 check_block 可能扑空（iframe 还在加载）。
+                self._check_chat_block(target, f"聊天页 {item.get('item_id')}", item)
+                self._dump_chat_failure(target, item)
+                return False, ("chat_page_not_opened" if new_page is None
+                               else "chat_editor_not_found")
 
             editor.click()
             # 按标签分流：textarea 用 fill（写 value + 触发 input），
@@ -1339,6 +1386,102 @@ class Session:
             return False, f"timeout:{str(e)[:120]}"
         except Exception as e:  # noqa: BLE001
             return False, f"error:{type(e).__name__}:{str(e)[:120]}"
+
+    # 聊天页失败现场的配额：一轮最多留 2 份。
+    # 连败 8 次不该写出 8 份一模一样的现场，头两份足够定位问题。
+    _FAIL_DUMP_MAX = 2
+
+    def _check_chat_block(self, p: Page, where: str, item: dict) -> None:
+        """聊天页的风控检查：命中时先把现场存下来，再把异常抛出去。
+
+        BlockedError 一抛，auto.run 的 finally 立刻 close_new_pages，
+        聊天页就没了。不在这里留证据，事后只剩一行「命中安全验证」，
+        看不到是滑块、punish 页还是整页 iframe——而这三者的处理办法完全不同。
+        """
+        try:
+            self.check_block(p, where=where)
+        except BlockedError:
+            self._dump_chat_failure(p, item)
+            raise
+
+    def _dump_chat_failure(self, p: Page, item: dict) -> None:
+        """聊天页找不到输入框时，把现场存下来再返回。
+
+        这类失败最难查：日志里只有一句 chat_editor_not_found，看不出到底是
+        安全验证、页面改版、还是「聊一聊」根本没开出聊天页。只靠猜改选择器，
+        改错一次就要再被抓一轮。存下截图 + DOM + 各候选选择器的探测结果，
+        下次照着它改，一次就能对上。
+
+        位置放 logs/ 而不是 out/：out/ 是给用户看的报告，logs/ 是排障现场，
+        两者混在一起，久了谁都找不到东西。
+        """
+        n = getattr(self, "_fail_dumps", 0)
+        if n >= self._FAIL_DUMP_MAX:
+            return
+        self._fail_dumps = n + 1
+
+        stamp = time.strftime("%m%d_%H%M%S")
+        base = self.cfg.log_dir / f"chat_fail_{stamp}_{item.get('item_id') or 'x'}"
+
+        try:
+            p.screenshot(path=f"{base}.png")
+        except Exception:
+            pass
+
+        # 逐个候选选择器探一遍：count 有但 visible 为 False，说明是隐藏的镜像框；
+        # count 为 0 才是真的改版。两种情况的修法完全不同，必须分开记录。
+        probe: dict[str, Any] = {}
+        for s in (self.cfg.browser["selectors"].get("chat_editor", ""), "textarea",
+                  "[contenteditable='true']", "div[role='textbox']",
+                  "[class*='editor'] [contenteditable]"):
+            if not s:
+                continue
+            try:
+                loc = p.locator(s).first
+                c = loc.count()
+                probe[s] = {"count": c,
+                            "visible": bool(loc.is_visible()) if c else False,
+                            "editable": bool(loc.is_editable()) if c else False}
+            except Exception as e:  # noqa: BLE001
+                probe[s] = {"err": type(e).__name__}
+
+        try:
+            body = re.sub(r"\s+", " ", p.locator("body").inner_text())[:600]
+        except Exception:
+            body = ""
+
+        try:
+            block = p.evaluate(BLOCK_JS)
+        except Exception:
+            block = {}
+
+        try:
+            page_title = p.title()
+        except Exception:
+            page_title = ""
+
+        meta = {
+            "item_id": item.get("item_id"),
+            "title": item.get("title"),
+            "url": p.url,
+            "page_title": page_title,
+            "editor_probe": probe,
+            "block_info": block,
+            "body": body,
+            "all_pages": [pg.url for pg in (self.ctx.pages if self.ctx else [])],
+        }
+        try:
+            (self.cfg.log_dir / f"chat_fail_{stamp}_{item.get('item_id') or 'x'}.json"
+             ).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            (self.cfg.log_dir / f"chat_fail_{stamp}_{item.get('item_id') or 'x'}.html"
+             ).write_text(p.content(), encoding="utf-8")
+        except Exception:
+            pass
+
+        ev(self.log, "chat_fail_dump",
+           f"失败现场已存：{base.name}.png / .json（聊天页 {p.url[:70]}，"
+           f"标题「{str(meta.get('page_title'))[:24]}」）",
+           level=logging.WARNING, item=item.get("item_id"), detail=str(probe)[:300])
 
     def dump_debug(self, keyword: str) -> Path:
         """页面结构变了的时候，先把现场存下来再改选择器。

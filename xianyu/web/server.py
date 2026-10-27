@@ -597,10 +597,15 @@ def _worker(p: dict):
         log.info(f"任务结束：{res}；浏览器保持打开，下次任务直接复用")
 
     except BlockedError as e:
+        # 拦在聊天页时那个页面是故意留着的：滑块浮层就在上面，
+        # 关掉就等于把人唯一能拖的地方也关了。所以提示要指向「去那个窗口拖」，
+        # 而不是笼统的「不要重跑」——用户不知道去哪儿处理，只会反复重跑。
+        tip = ("滑块验证页已留在浏览器里，请到那个窗口拖动滑块完成验证；"
+               "过完也别马上重跑，隔 15~30 分钟再试，让风控先冷下来")
         with _LOCK:
-            STATE["error"] = f"被风控拦截：{e.where}（已停止，不要立刻重跑）"
+            STATE["error"] = f"被风控拦截：{e.where}。{tip}"
         if log:
-            log.error(f"被风控拦截：{e.where}")
+            log.error(f"被风控拦截：{e.where}｜{tip}")
     except Exception as e:  # noqa: BLE001
         with _LOCK:
             STATE["error"] = f"{type(e).__name__}: {e}"
