@@ -443,10 +443,23 @@ class Session:
     # 登录身份 cookie。注意不能按域清：cna / _m_h5_tk / tfstk 这些设备指纹
     # 也挂在 .goofish.com 底下，按域清会让下次登录看起来「像台新机器」，
     # 反而更容易被安全验证拦下来。
+    #
+    # 踩过的坑：只清 unb / cookie2 / sgcookie 三个是不够的 ——
+    # havana_lgc2_77 是淘宝统一登录体系的加密票据（HttpOnly），清了 unb
+    # 它还在，页面一打开就静默续登并重新下发 unb，表现为「退出后点登录
+    # 不用扫码直接就进去了」。所以 havana / _hvn 系列必须整族清掉。
     AUTH_COOKIES = ("unb", "cookie2", "sgcookie", "cookie17", "tracknick",
                     "_nk_", "lgc", "_l_g_", "dnk", "tt", "_tb_token_",
                     "uc1", "uc3", "uc4", "x5sec", "csg", "skt",
-                    "existShopCookie", "cancelledSubSites")
+                    "existShopCookie", "cancelledSubSites",
+                    "last_cc", "last_u_xianyu_xianyu_sdkSilent")
+    # 淘宝隔三差五给 havana 系列 cookie 改名/加后缀（havana_lgc2_77、
+    # havana_lgc_exp…），精确名单追不完，按前缀整族匹配。
+    AUTH_COOKIE_PREFIXES = ("havana_", "_hvn_")
+
+    def _is_auth_cookie(self, name: str) -> bool:
+        return name in self.AUTH_COOKIES or any(
+            name.startswith(p) for p in self.AUTH_COOKIE_PREFIXES)
 
     def clear_login_cookies(self) -> tuple[int, bool]:
         """退出登录：清掉闲鱼/淘宝的身份 cookie。返回 (清掉的条数, 是否退化成按域全清)。
@@ -464,7 +477,7 @@ class Session:
         assert self.ctx is not None
         n = 0
         for c in self.ctx.cookies():
-            if c.get("name") not in self.AUTH_COOKIES:
+            if not self._is_auth_cookie(c.get("name") or ""):
                 continue
             try:
                 self.ctx.clear_cookies(name=c["name"], domain=c["domain"])

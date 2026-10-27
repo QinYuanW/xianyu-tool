@@ -40,17 +40,26 @@ SEED = [
     ("_m_h5_tk",   "h5tk",          ".goofish.com"),
     ("tfstk",      "tfstack",       ".goofish.com"),
     ("uid",        "1",             ".example.com"),
+    # havana 一族：静默续登的元凶，必须整族清掉（走前缀匹配）
+    ("havana_lgc2_77", "hv" + "t" * 200, ".goofish.com"),
+    ("havana_lgc_exp", "hvx",            ".goofish.com"),
+    ("_hvn_lgc_",      "accname",        ".goofish.com"),
+    ("last_cc",        "cn",             "passport.goofish.com"),
 ]
-IDENTITY = {"unb", "cookie2", "sgcookie", "_tb_token_"}
+IDENTITY = {"unb", "cookie2", "sgcookie", "_tb_token_",
+            "havana_lgc2_77", "havana_lgc_exp", "_hvn_lgc_", "last_cc"}
 FINGERPRINT = {"cna", "_m_h5_tk", "tfstk"}
 OTHER = {"uid"}
 
 
 def _stub(ctx, force_logged_in: bool | None = None):
-    """只借 Session 的两个方法，不走 start()——那会去开真 profile。"""
+    """只借 Session 的几个方法，不走 start()——那会去开真 profile。"""
+    from types import MethodType
     s = SimpleNamespace(ctx=ctx, log=log,
                         LOGIN_COOKIE=Session.LOGIN_COOKIE,
-                        AUTH_COOKIES=Session.AUTH_COOKIES)
+                        AUTH_COOKIES=Session.AUTH_COOKIES,
+                        AUTH_COOKIE_PREFIXES=Session.AUTH_COOKIE_PREFIXES)
+    s._is_auth_cookie = MethodType(Session._is_auth_cookie, s)
     if force_logged_in is None:
         s.has_login_cookie = lambda: bool(Session.cookie_value(s, Session.LOGIN_COOKIE))
     else:
