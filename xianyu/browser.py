@@ -440,6 +440,59 @@ class Session:
         """
         return bool(self.cookie_value(self.LOGIN_COOKIE))
 
+    # 登录身份 cookie。注意不能按域清：cna / _m_h5_tk / tfstk 这些设备指纹
+    # 也挂在 .goofish.com 底下，按域清会让下次登录看起来「像台新机器」，
+    # 反而更容易被安全验证拦下来。
+    AUTH_COOKIES = ("unb", "cookie2", "sgcookie", "cookie17", "tracknick",
+                    "_nk_", "lgc", "_l_g_", "dnk", "tt", "_tb_token_",
+                    "uc1", "uc3", "uc4", "x5sec", "csg", "skt",
+                    "existShopCookie", "cancelledSubSites")
+
+    def clear_login_cookies(self) -> tuple[int, bool]:
+        """退出登录：清掉闲鱼/淘宝的身份 cookie。返回 (清掉的条数, 是否退化成按域全清)。
+
+        先按名单精确清，保住 cna / _m_h5_tk / tfstk 这类设备指纹 ——
+        登录环境看起来还是「同一台机器」，下次扫码不容易被安全验证刁难。
+
+        清完必须验一次 unb：淘宝隔三差五加新的登录 cookie，名单不可能永远全。
+        万一 unb 还在，就退回「按域全清」兜底，并在日志里说清楚代价（指纹也没了）。
+        宁可多清，也不能出现「点了退出、下次打开还是登录状态」。
+
+        Chrome 127+ 起 cookie 的 value 是 App-Bound 加密的，读磁盘上的
+        Cookies 库拿不到值，所以判断一律走 ctx 的实时视图。
+        """
+        assert self.ctx is not None
+        n = 0
+        for c in self.ctx.cookies():
+            if c.get("name") not in self.AUTH_COOKIES:
+                continue
+            try:
+                self.ctx.clear_cookies(name=c["name"], domain=c["domain"])
+                n += 1
+            except Exception:
+                pass
+
+        if self.has_login_cookie():
+            host_ok = lambda h: any(  # noqa: E731
+                (h or "").lstrip(".").lower() == d
+                or (h or "").lstrip(".").lower().endswith("." + d)
+                for d in ("goofish.com", "taobao.com", "tmall.com",
+                          "alicdn.com", "alipay.com", "taobao.net"))
+            for c in self.ctx.cookies():
+                if host_ok(c.get("domain")):
+                    try:
+                        self.ctx.clear_cookies(name=c["name"], domain=c["domain"])
+                        n += 1
+                    except Exception:
+                        pass
+            ev(self.log, "logout_wipe",
+               f"名单里的 cookie 清完 unb 仍在，已按域全清（设备指纹一并清除），共 {n} 条",
+               level=logging.WARNING)
+            return n, True
+
+        ev(self.log, "logout_ok", f"已清除 {n} 个身份 cookie（{self.LOGIN_COOKIE} 已消失）")
+        return n, False
+
     # 登录弹窗独有文案（iframe 外可见的部分）。只能挑「只在登录框里出现」的词：
     # 顶上导航那个「登录」按钮文字太通用，页脚、帮助页都可能命中。
     LOGGED_OUT_MARKERS = ("短信登录", "密码登录", "请输入手机号", "获取验证码")

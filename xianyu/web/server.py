@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import sys
 import threading
 import time
@@ -39,6 +40,26 @@ STATE = {
 _LOCK = threading.Lock()
 _STOP = None          # auto.Stopper
 _THREAD: threading.Thread | None = None
+
+# 浏览器归属锁：跑任务 / 登录核验 / 退出登录 三件事都要独占 profile。
+# 两个 Chromium 同时 launch_persistent_context 同一个 user_data_dir 会直接崩，
+# 而且崩的是「后起的那个」，看起来像是新功能有 bug。
+_BROWSER_LOCK = threading.Lock()
+
+# 登录态缓存。精确判定要开浏览器 goto /im（6~8 秒 + 弹窗），不能放进页面轮询，
+# 所以分两层：
+#   · 便宜层 _cookie_probe()：只读 profile 里的 Cookies 库，回答「unb 这行还在不在」；
+#   · 精确层：点「登录 / 核验」时跑 is_logged_in / verify_login，结论写进这里。
+# 页面每 3 秒只读这个 dict，永远不会因为看状态而反复弹浏览器。
+_SESSION = {
+    "logged_in": None,     # None=未核验, True/False=浏览器实测过
+    "has_cookie": None,    # 便宜层结论
+    "account": "",         # unb 尾号
+    "phase": "idle",       # idle | waiting | ok | fail | timeout
+    "msg": "",
+    "at": 0.0,
+    "cookie_hint": "",
+}
 
 
 class WebLogHandler(logging.Handler):
@@ -89,6 +110,166 @@ def _num(p: dict, key: str) -> float | None:
         return float(raw)
     except ValueError:
         return None
+
+
+def _cookie_db(cfg):
+    """profile 里的 Cookies 库路径。Chrome 120+ 放在 Default/Network/ 下。"""
+    for rel in ("Default/Network/Cookies", "Default/Cookies"):
+        p = cfg.user_data_dir / rel
+        if p.exists():
+            return p
+    return None
+
+
+def _cookie_probe(cfg) -> tuple[bool | None, str]:
+    """只读 profile 的 Cookies 库，回答「unb 这一行还在不在」。
+
+    Chrome 127 之后 value 列一律为空，真值只存在 encrypted_value（App-Bound 加密），
+    所以这里拿不到账号本身。但这已经够用：行都不在 = 必然没登录；行还在 = 可能有，
+    而「服务端会话是否已失效」只有浏览器实测能判（见 browser.is_logged_in 的注释，
+    cookie 齐全但会话已死是常态）。
+
+    返回 (True/False/None, 说明)。None 表示读不出来。
+    """
+    db = _cookie_db(cfg)
+    if db is None:
+        return None, "还没有 profile，先点「登录」扫一次码"
+    try:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro&immutable=1",
+                              uri=True, timeout=1.0)
+        try:
+            row = con.execute(
+                "select host_key from cookies where name = ? and host_key like ?",
+                ("unb", "%goofish%"),
+            ).fetchone()
+        finally:
+            con.close()
+    except Exception as e:  # noqa: BLE001
+        # 浏览器正在跑时库会被锁住，读不出来就先别下结论：
+        # 「读不到」不等于「没登录」，等任务结束浏览器一关，下一轮轮询就能读到
+        return None, f"cookie 库正被浏览器占用（{type(e).__name__}），任务结束后恢复显示"
+    return (True, "") if row else (False, "profile 里没有 unb cookie")
+
+
+def _session_payload(cfg) -> dict:
+    has, hint = _cookie_probe(cfg)
+    with _LOCK:
+        _SESSION["has_cookie"] = has
+        if has is False:
+            # 库都干净了，就没必要再开浏览器确认
+            _SESSION["logged_in"] = False
+            _SESSION["account"] = ""
+        d = dict(_SESSION)
+        d["cookie_hint"] = hint
+        d["running"] = bool(STATE["running"])
+        # 登录/退出线程一启动就把 phase 置成 waiting，前端据此锁按钮
+        d["busy"] = bool(STATE["running"]) or _SESSION["phase"] == "waiting"
+    return d
+
+
+def _login_worker():
+    """后台登录：已登录就直接核验通过，没登录才等人扫码。
+
+    ensure_login 内部本来就「已登录 → 立刻返回 False」，所以这个按钮天然兼职
+    「核验」：有登录态 3~5 秒出结果，没有才弹二维码等 180 秒。
+    """
+    from xianyu.browser import BlockedError, Session
+    from xianyu.config import load
+    from xianyu.logger import setup
+
+    log = None
+    try:
+        cfg = load(ROOT / "config.yaml")
+        log, _p = setup(cfg.log_dir, verbose=False)
+        log.addHandler(WebLogHandler())
+        log.info("登录任务：打开浏览器并核验登录态")
+
+        with Session(cfg, log) as sess:
+            freshly = sess.ensure_login(interactive=True)
+            if not sess.verify_login():
+                with _LOCK:
+                    _SESSION.update(
+                        logged_in=False, account="", phase="fail", at=time.time(),
+                        msg="扫码后页面仍要求登录，登录态没生效。常见原因：手机点完「确认登录」"
+                            "马上就关了窗口、同账号在别处登录把它顶掉了、或触发了安全验证。")
+                log.error("登录核验未通过：扫码后页面仍要求登录")
+                return
+            unb = str(sess.cookie_value(sess.LOGIN_COOKIE) or "")
+            with _LOCK:
+                _SESSION.update(
+                    logged_in=True, has_cookie=True, account=unb[-6:], phase="ok",
+                    at=time.time(),
+                    msg="已登录（本次是重新扫码）" if freshly else "登录态有效，无需重新扫码")
+            log.info(f"登录态确认：unb={unb[:4]}…{unb[-4:]}，"
+                     f"{'新扫码' if freshly else '复用 profile'}")
+    except TimeoutError as e:
+        with _LOCK:
+            _SESSION.update(logged_in=False, account="", phase="timeout",
+                            at=time.time(),
+                            msg=f"{e}｜没扫上就再点一次「登录」。")
+        if log:
+            log.warning(f"等待扫码超时：{e}")
+    except BlockedError as e:
+        with _LOCK:
+            _SESSION.update(phase="fail", at=time.time(),
+                            msg=f"被风控拦截：{e.where}。别立刻重试，过一会儿再登。")
+        if log:
+            log.error(f"登录时被风控拦截：{e.where}")
+    except Exception as e:  # noqa: BLE001
+        with _LOCK:
+            _SESSION.update(phase="fail", at=time.time(),
+                            msg=f"{type(e).__name__}: {str(e)[:180]}")
+        if log:
+            log.error(f"登录异常：{e}")
+            log.error(traceback.format_exc()[:1500])
+    finally:
+        _BROWSER_LOCK.release()
+
+
+def _logout_worker():
+    """后台退出登录：开一个浏览器把身份 cookie 清掉再关。
+
+    为什么不直接删磁盘上的 Cookies 文件：浏览器没在跑的时候删文件也不会让
+    已落盘的加密指纹失效，而且下次启动 Chrome 可能从 LevelDB 里恢复回来。
+    走 ctx.clear_cookies() 是唯一能保证 Chrome 自己把变更写回去的路子。
+    """
+    from xianyu.browser import Session
+    from xianyu.config import load
+    from xianyu.logger import setup
+
+    log = None
+    try:
+        cfg = load(ROOT / "config.yaml")
+        log, _p = setup(cfg.log_dir, verbose=False)
+        log.addHandler(WebLogHandler())
+        log.info("退出登录：清除 profile 里的身份 cookie")
+
+        with Session(cfg, log) as sess:
+            n, wiped = sess.clear_login_cookies()
+            still = sess.has_login_cookie()
+
+        if still:
+            with _LOCK:
+                _SESSION.update(phase="fail", at=time.time(),
+                                msg=f"清完 {n} 个之后 unb 还在，退出没成功，可能是 profile 被占用。")
+            if log:
+                log.error("退出登录失败：unb 仍然存在")
+            return
+        with _LOCK:
+            _SESSION.update(logged_in=False, has_cookie=False, account="", phase="ok",
+                            at=time.time(),
+                            msg=f"已退出登录（清掉 {n} 个 cookie"
+                                + ("，含一次全清兜底" if wiped else "") + "）")
+        if log:
+            log.info(f"退出登录完成：清掉 {n} 个 cookie" + ("（全清兜底）" if wiped else ""))
+    except Exception as e:  # noqa: BLE001
+        with _LOCK:
+            _SESSION.update(phase="fail", at=time.time(),
+                            msg=f"{type(e).__name__}: {str(e)[:180]}")
+        if log:
+            log.error(f"退出登录异常：{e}")
+    finally:
+        _BROWSER_LOCK.release()
 
 
 def _worker(p: dict):
@@ -143,6 +324,17 @@ def _worker(p: dict):
                 STATE["result"] = {"summary": d, "rows": list(rows), "partial": True}
 
         with Session(cfg, log) as sess:
+            # 开跑前必须确认登录态。少了这一步，登录失效时任务不会报错，
+            # 只会「搜索页一条都抓不到、每个商品都失败」，人根本猜不到是没登录。
+            if not sess.is_logged_in():
+                with _LOCK:
+                    _SESSION.update(logged_in=False, account="", phase="fail",
+                                    at=time.time(), msg="登录态已失效，需要重新扫码")
+                raise RuntimeError("登录态已失效，请点卡片顶部的「登录 / 核验」扫码后再运行")
+            unb = str(sess.cookie_value(sess.LOGIN_COOKIE) or "")
+            with _LOCK:
+                _SESSION.update(logged_in=True, has_cookie=True, account=unb[-6:],
+                                phase="ok", at=time.time(), msg="")
             res = auto.run(cfg, sess, store, log, task, stopper=_STOP,
                            progress=on_progress, records=rows)
 
@@ -165,6 +357,12 @@ def _worker(p: dict):
         with _LOCK:
             STATE["running"] = False
         _STOP = None
+        # 与 /api/start 里的 acquire 配对。正常情况下一定持有；
+        # 万一将来有别的入口复用了 _worker，别让这里的 release 变成二次错误。
+        try:
+            _BROWSER_LOCK.release()
+        except RuntimeError:
+            pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -246,6 +444,20 @@ class Handler(BaseHTTPRequestHandler):
                     "error": STATE["error"],
                 })
 
+        if path == "/api/session":
+            # 只读内存 + 一次几十毫秒的 sqlite 查询，前端每 3 秒轮询一次没问题。
+            # 绝不在这里开浏览器：那会 6~8 秒弹出窗口，还会和正在跑的任务抢 profile。
+            try:
+                from xianyu.config import load
+                cfg = load(ROOT / "config.yaml")
+            except Exception as e:  # noqa: BLE001
+                return self._json({
+                    "logged_in": None, "has_cookie": None, "account": "",
+                    "phase": "fail", "msg": f"配置读取失败：{e}", "at": time.time(),
+                    "cookie_hint": str(e), "busy": False, "running": False,
+                })
+            return self._json(_session_payload(cfg))
+
         if path == "/api/config":
             # 把页面要用的默认值从 config.yaml 读出来，避免前端和配置两处维护
             try:
@@ -267,14 +479,63 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/start":
             p = self._body()
+            # 先抢浏览器独占权，再谈「有没有任务在跑」：登录 / 退出也要开浏览器，
+            # 两边同时起 Chromium 抢同一个 user_data_dir 会直接崩（崩的还是后起的那个）
+            if not _BROWSER_LOCK.acquire(blocking=False):
+                return self._json({"ok": False,
+                                   "error": "登录 / 退出登录正在进行，等它结束再开始"}, 409)
             with _LOCK:
                 if STATE["running"]:
+                    _BROWSER_LOCK.release()
                     return self._json({"ok": False, "error": "已经有一个任务在跑"}, 409)
                 STATE.update({"running": True, "started_at": time.time(), "logs": deque(maxlen=600),
                               "progress": {}, "result": None, "error": "", "params": p})
-            _THREAD = threading.Thread(target=_worker, args=(p,), daemon=True)
-            _THREAD.start()
+            try:
+                _THREAD = threading.Thread(target=_worker, args=(p,), daemon=True)
+                _THREAD.start()
+            except Exception as e:  # noqa: BLE001
+                # 线程都没起来，锁和状态得还回去，否则页面会永远卡在「运行中」
+                _BROWSER_LOCK.release()
+                with _LOCK:
+                    STATE["running"] = False
+                return self._json({"ok": False, "error": f"启动失败：{e}"}, 500)
             return self._json({"ok": True})
+
+        if path == "/api/login":
+            if not _BROWSER_LOCK.acquire(blocking=False):
+                return self._json({"ok": False,
+                                   "error": "任务正在运行，或另一个登录操作还没结束"}, 409)
+            with _LOCK:
+                STATE["error"] = ""
+                STATE["logs"].clear()   # 别让上次任务的日志和这次的登录过程混在一起
+                _SESSION.update(phase="waiting", at=time.time(),
+                                msg="浏览器已打开，请用闲鱼 App 扫码（已登录则会直接核验通过）")
+            try:
+                threading.Thread(target=_login_worker, daemon=True).start()
+            except Exception as e:  # noqa: BLE001
+                _BROWSER_LOCK.release()
+                with _LOCK:
+                    _SESSION.update(phase="fail", msg=f"启动登录线程失败：{e}")
+                return self._json({"ok": False, "error": f"启动登录线程失败：{e}"}, 500)
+            return self._json({"ok": True, "msg": "浏览器已打开，请扫码"})
+
+        if path == "/api/logout":
+            if not _BROWSER_LOCK.acquire(blocking=False):
+                return self._json({"ok": False,
+                                   "error": "任务正在运行，先停止任务再退出登录"}, 409)
+            with _LOCK:
+                STATE["error"] = ""
+                STATE["logs"].clear()
+                _SESSION.update(phase="waiting", at=time.time(),
+                                msg="正在清除登录态（要开一次浏览器才能把 cookie 写回 profile）")
+            try:
+                threading.Thread(target=_logout_worker, daemon=True).start()
+            except Exception as e:  # noqa: BLE001
+                _BROWSER_LOCK.release()
+                with _LOCK:
+                    _SESSION.update(phase="fail", msg=f"启动退出线程失败：{e}")
+                return self._json({"ok": False, "error": f"启动退出线程失败：{e}"}, 500)
+            return self._json({"ok": True, "msg": "正在退出登录，大约 5 秒"})
 
         if path == "/api/stop":
             if _STOP is not None:

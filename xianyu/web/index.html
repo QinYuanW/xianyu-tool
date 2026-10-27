@@ -91,6 +91,25 @@
   .banner.warn{background:rgba(255,176,32,.08);border:1px solid rgba(255,176,32,.3);color:#ffd88a}
   .kbd{font-family:var(--mono);background:var(--panel2);border:1px solid var(--line);
        border-radius:5px;padding:1px 5px;font-size:11px}
+
+  /* 登录态条：常驻在「运行条件」卡片顶部。跑任务前最该看到的就是它——
+     登录失效时任务不会报错，只会安静地一条都抓不到。 */
+  .acct{display:flex;align-items:center;gap:8px;padding:9px 14px;
+        background:#12161d;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}
+  .acct .dotl{width:7px;height:7px;border-radius:50%;background:#3a4152;flex:none}
+  .acct.ok .dotl{background:var(--ok)}
+  .acct.bad .dotl{background:var(--err)}
+  .acct.wait .dotl{background:var(--warn);animation:pulse 1.6s infinite}
+  .acct .who{color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .acct.ok .who{color:var(--ok)}
+  .acct.bad .who{color:var(--err)}
+  .acct .sp{flex:1}
+  .acct button{background:transparent;border:1px solid var(--line);color:var(--text);
+    padding:4px 10px;border-radius:7px;font-size:12px;cursor:pointer;font-family:inherit;
+    transition:.15s;white-space:nowrap}
+  .acct button:hover:not(:disabled){border-color:#4a5468;background:var(--panel2)}
+  .acct button:disabled{opacity:.35;cursor:not-allowed}
+  .acct button.danger:hover:not(:disabled){border-color:var(--err);color:var(--err)}
 </style>
 </head>
 <body>
@@ -104,6 +123,15 @@
         <span class="pill" id="statePill"><i class="live"></i><span id="stateText">空闲</span></span>
       </div>
     </div>
+
+    <div class="acct" id="acctBar">
+      <i class="dotl"></i>
+      <span class="who" id="acctText">登录态检测中…</span>
+      <span class="sp"></span>
+      <button id="btnLogin" title="打开浏览器核验登录态；没登录就扫码">登录 / 核验</button>
+      <button id="btnLogout" class="danger" title="清除 profile 里的闲鱼登录 cookie">退出</button>
+    </div>
+
     <div class="bd">
       <div id="banner" class="banner err"></div>
 
@@ -356,6 +384,92 @@ function banner(msg, kind){
   b.className = "banner show " + (kind || "err");
 }
 function clearBanner(){ $("banner").className = "banner"; }
+
+// ---------- 登录态 ----------
+// 这里只读 /api/session：服务端不会因为轮询就去开浏览器（开一次 6~8 秒还要弹窗），
+// 精确核验只在点「登录 / 核验」时做。
+// 三档显示：已核验（绿）/ 可能有、未核验（黄）/ 未登录（红）。
+let lastPhase = "";
+async function pollSession(){
+  let d;
+  try { d = await (await fetch("/api/session")).json(); } catch(e){ return; }
+  const bar = $("acctBar"), txt = $("acctText");
+  bar.classList.remove("ok", "bad", "wait");
+  // 上一次操作的结论挂 tooltip，不占版面
+  bar.title = d.msg || "";
+
+  if (d.phase === "waiting"){
+    bar.classList.add("wait");
+    txt.textContent = d.msg || "浏览器已打开，请在窗口里扫码…";
+  } else if (d.logged_in === true){
+    bar.classList.add("ok");
+    txt.textContent = "已登录" + (d.account ? " · 尾号 " + d.account : "") + "（已核验）";
+  } else if (d.logged_in === false){
+    bar.classList.add("bad");
+    txt.textContent = d.has_cookie === false ? "未登录 · profile 里没有登录 cookie" : "未登录";
+  } else if (d.has_cookie === true){
+    bar.classList.add("wait");
+    txt.textContent = "可能有登录态 · 点「登录 / 核验」确认";
+  } else {
+    bar.classList.add("bad");
+    txt.textContent = d.cookie_hint || "还没有 profile，先登录一次";
+  }
+
+  // 扫码/核验结束时把顶部那条提示收掉
+  if (lastPhase === "waiting" && d.phase !== "waiting"){
+    if (d.phase === "ok") clearBanner();
+    else if (d.msg) banner(d.msg);
+  }
+  lastPhase = d.phase;
+
+  // 任务在跑、或登录/退出还没结束，按钮一律锁住——两个 Chromium 抢同一个
+  // profile 会直接把浏览器开崩
+  const busy = !!d.busy || !!d.running;
+  $("btnLogin").disabled = busy;
+  $("btnLogout").disabled = busy || (d.logged_in === false && d.has_cookie === false);
+}
+
+$("btnLogin").onclick = async () => {
+  clearBanner();
+  $("btnLogin").disabled = true;
+  banner("正在打开浏览器窗口：已登录会直接核验通过，没登录请用闲鱼 App 扫码（最长等 180 秒）。", "warn");
+  let d;
+  try {
+    d = await (await fetch("/api/login", {method: "POST"})).json();
+  } catch(e){
+    d = {ok: false, error: "请求失败：" + e};
+  }
+  if (!d.ok){
+    $("btnLogin").disabled = false;
+    banner(d.error || "登录启动失败");
+    return;
+  }
+  $("acctText").textContent = d.msg || "浏览器已打开…";
+  pollSession();
+};
+
+$("btnLogout").onclick = async () => {
+  if (!confirm("退出登录会清除 profile 里的闲鱼登录 cookie（不动浏览器指纹和缓存），\n下次运行前需要重新扫码。确定退出？")) return;
+  clearBanner();
+  $("btnLogout").disabled = true;
+  banner("正在清除登录态…", "warn");
+  let d;
+  try {
+    d = await (await fetch("/api/logout", {method: "POST"})).json();
+  } catch(e){
+    d = {ok: false, error: "请求失败：" + e};
+  }
+  if (!d.ok){
+    $("btnLogout").disabled = false;
+    banner(d.error || "退出失败");
+    return;
+  }
+  pollSession();
+};
+
+setInterval(pollSession, 3000);
+pollSession();
+
 
 // ---------- 启动 / 停止 ----------
 $("btnStart").onclick = async () => {
