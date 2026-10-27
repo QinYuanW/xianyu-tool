@@ -12,7 +12,6 @@ import argparse
 import random
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,30 +20,12 @@ from .config import Config, load
 from .logger import ev, setup
 from .ratelimit import Pacer
 from .store import Store
+from .sync_im import sync_history
 
 if TYPE_CHECKING:  # 只为类型标注，避免在没装 playwright 时连 --help 都跑不起来
     from .browser import Session
 
 ROOT = Path(__file__).resolve().parent.parent
-
-
-def _self_opened(create_at_ms: int, act_ts: str, tol: float = 180.0) -> bool:
-    """这个会话是不是工具自己点「聊一聊」建出来的空会话？
-
-    判据：会话创建时间与工具最近一次「只打开/只填话术」的时间差在容差内。
-    调用方还需保证该卖家从没真发成功过（见 Store.draft_only_sellers）。
-
-    为什么需要：点「聊一聊」在闲鱼侧就是建了一个真实会话，一个字没发也算。
-    不排除的话，试跑一遍就等于把这些卖家永久锁成「已触达」。
-    """
-    if not create_at_ms or not act_ts:
-        return False
-    try:
-        conv = int(create_at_ms) / 1000.0
-        act = datetime.fromisoformat(str(act_ts)).timestamp()
-    except (TypeError, ValueError):
-        return False
-    return abs(conv - act) <= tol
 
 
 # ---------------------------------------------------------------- 检索
@@ -543,57 +524,32 @@ def main(argv: list[str] | None = None) -> int:
                 # 把「我聊过谁」从消息页同步进本地库。
                 # 闲鱼没有 Boss 那种按钮文案可以区分是否聊过，所以这是唯一的冷启动办法：
                 # 不跑它，工具只知道「自己发过消息的卖家」，用户手动聊过的完全不知情。
-                peers = sess.fetch_chat_peers()
-                if not peers:
+                # 具体流程在 sync_im.py，控制台的同名按钮走的是同一份代码。
+                try:
+                    r = sync_history(cfg, sess, store, log)
+                except RuntimeError as e:
                     print("\n" + "=" * 58)
-                    print(" ✗ 没从消息页解析到任何历史会话")
-                    print("   可能原因：")
-                    print("     · 这个账号确实还没有任何聊天记录")
-                    print("     · 消息页改版，WebSocket 帧结构变了（跑 tools/probe_im5.py 看现场）")
-                    print("     · 消息页没加载完，加长等待：改 wait_sec 或重跑一次")
+                    print(f" ✗ {e}")
+                    print("   排查：tools/probe_im5.py 看消息页现场")
                     print("=" * 58 + "\n")
                     return 6
 
-                # 先摘掉「工具自己造出来的空会话」：手动点「聊一聊」就会在闲鱼侧
-                # 建会话，哪怕一个字都没发。不排除的话，试跑一遍就等于把这些卖家
-                # 永久锁成「已触达」，之后再跑同一批商品会被直接跳过。
-                drafts = store.draft_only_sellers()
-                keep: list[str] = []
-                self_made: list[str] = []
-                for peer, info in peers.items():
-                    stamps = drafts.get(peer) or []
-                    # 任一一次「只打开/只填话术」的时间与会话创建时间对得上就算：
-                    # 同一个卖家被试跑多次时，闲鱼只建一次会话，后面的动作时间
-                    # 离 createAt 很远，只比最近一次会漏判。
-                    if any(_self_opened(info.get("create_at") or 0, ts) for ts in stamps):
-                        self_made.append(peer)
-                    else:
-                        keep.append(peer)
-
-                new_cnt = store.mark_history_contacted(keep)
-                old_cnt = len(keep) - new_cnt
-                # 顺带把历史上被误标的空会话放回「未触达」：它们一条消息都没发出去，
-                # 却因为建了会话而被永久锁死，用户会看到「这商品怎么永远不发」。
-                reset_n = store.unmark_draft_only(self_made)
-                me = str(sess.cookie_value(sess.LOGIN_COOKIE) or "")
-                purged = store.purge_system_sellers(me)
-
                 print("\n" + "=" * 58)
                 print(" ✓ 已从消息页同步历史会话")
-                print(f"   本次解析会话      : {len(peers)} 个卖家")
-                print(f"   其中之前已标记过  : {old_cnt} 个")
-                print(f"   本次新增标记      : {new_cnt} 个")
-                print(f"   累计已聊过卖家    : {store.count_contacted_sellers()} 个")
+                print(f"   本次解析会话      : {r['peers']} 个卖家")
+                print(f"   其中之前已标记过  : {r['already']} 个")
+                print(f"   本次新增标记      : {r['marked']} 个")
+                print(f"   累计已聊过卖家    : {r['total']} 个")
                 print("   这些卖家以后不会再被打招呼（collect 阶段就会被拦掉）")
-                if self_made:
+                if r["self_made"]:
                     print("-" * 58)
-                    print(f"   跳过的空会话      : {len(self_made)} 个")
+                    print(f"   跳过的空会话      : {r['self_made']} 个")
                     print("   这是「只填不发」试跑时点开「聊一聊」建的会话：字一个没发，")
                     print("   所以不算聊过。不排除的话，试跑一遍就把这些卖家白锁了。")
-                    if reset_n:
-                        print(f"   放回未触达        : {reset_n} 个（历史上被误标的空会话）")
-                if purged:
-                    print(f"   顺手清掉的系统号  : {purged} 个（0 / -1 / 100 / 你自己）")
+                    if r["reset"]:
+                        print(f"   放回未触达        : {r['reset']} 个（历史上被误标的空会话）")
+                if r["purged"]:
+                    print(f"   顺手清掉的系统号  : {r['purged']} 个（0 / -1 / 100 / 你自己）")
                 print("=" * 58 + "\n")
                 return 0
             if args.cmd == "login":

@@ -31,6 +31,8 @@ sys.path.insert(0, str(ROOT))
 
 STATE = {
     "running": False,
+    "syncing": False,     # 「同步历史会话」进行中（和 running 一样会锁住按钮）
+    "sync": None,         # 最近一次同步的摘要，给页面显示「上次同步 +N」
     "started_at": 0.0,
     "logs": deque(maxlen=600),
     "progress": {},
@@ -240,9 +242,12 @@ def _session_payload(cfg) -> dict:
         d = dict(_SESSION)
         d["cookie_hint"] = hint
         d["running"] = bool(STATE["running"])
+        d["syncing"] = bool(STATE["syncing"])
+        d["last_sync"] = STATE["sync"]
         d["browser_open"] = _SESS is not None
-        # 登录/退出线程一启动就把 phase 置成 waiting，前端据此锁按钮
-        d["busy"] = bool(STATE["running"]) or _SESSION["phase"] == "waiting"
+        # 登录/退出/同步线程一启动就把 phase 置成 waiting，前端据此锁按钮
+        d["busy"] = (bool(STATE["running"]) or bool(STATE["syncing"])
+                     or _SESSION["phase"] == "waiting")
     return d
 
 
@@ -352,6 +357,61 @@ def _logout_worker():
         _BROWSER_LOCK.release()
 
 
+def _sync_worker():
+    """同步历史会话：把「我在用工具之前手动聊过谁」补进本地库。
+
+    没有这一步，去重只能看见工具自己发过的卖家，首轮会把老客户再打扰一遍。
+    流程本身在 sync_im.sync_history，CLI 的 `run.bat sync-im` 走的是同一份代码。
+    """
+    from xianyu.config import load
+    from xianyu.logger import setup
+    from xianyu.store import Store
+    from xianyu.sync_im import sync_history
+
+    log = None
+    try:
+        cfg = load(ROOT / "config.yaml")
+        log, _p = setup(cfg.log_dir, verbose=False)
+        log.addHandler(WebLogHandler())
+        log.info("同步历史会话：读取消息页，把「我聊过谁」补进本地库")
+
+        sess = _get_sess(cfg, log)
+        if not sess.is_logged_in():
+            with _LOCK:
+                _SESSION.update(logged_in=False, account="", phase="fail",
+                                at=time.time(), msg="登录态已失效，需要重新扫码")
+            raise RuntimeError("登录态已失效，请点「登录 / 核验」扫码后再同步")
+        unb = str(sess.cookie_value(sess.LOGIN_COOKIE) or "")
+        with _LOCK:
+            _SESSION.update(logged_in=True, has_cookie=True, account=unb[-6:],
+                            phase="ok", at=time.time(), msg="")
+            STATE["error"] = ""
+
+        store = Store(cfg.db_path)
+        try:
+            r = sync_history(cfg, sess, store, log)
+        finally:
+            store.close()
+
+        with _LOCK:
+            STATE["sync"] = dict(r, at=time.time())
+        log.info(f"同步完成：会话 {r['peers']} 个，新增标记 {r['marked']} 个，"
+                 f"累计已聊过 {r['total']} 个卖家")
+    except Exception as e:  # noqa: BLE001
+        with _LOCK:
+            STATE["error"] = f"同步失败：{type(e).__name__}: {e}"
+        if log:
+            log.error(f"同步历史会话失败：{e}")
+            log.error(traceback.format_exc()[:1500])
+    finally:
+        with _LOCK:
+            STATE["syncing"] = False
+        try:
+            _BROWSER_LOCK.release()
+        except RuntimeError:
+            pass
+
+
 def _worker(p: dict):
     """后台任务：一个完整的 auto 运行。异常一律捕获，不能让线程静默死掉。
 
@@ -364,6 +424,7 @@ def _worker(p: dict):
     from xianyu.config import load
     from xianyu.logger import setup
     from xianyu.store import Store
+    from xianyu.sync_im import sync_history
 
     log = None
     try:
@@ -419,6 +480,21 @@ def _worker(p: dict):
         with _LOCK:
             _SESSION.update(logged_in=True, has_cookie=True, account=unb[-6:],
                             phase="ok", at=time.time(), msg="")
+
+        # 「开跑前先同步历史会话」：把用户手动聊过的卖家补进基线，
+        # 否则这批人会被当成没聊过、再打扰一遍。同步失败不致命（只是去重不全），
+        # 所以只记警告继续跑，不把整轮任务打断。
+        if p.get("sync_first"):
+            log.info("开跑前先同步历史会话（读消息页，约 15~45 秒）")
+            try:
+                r = sync_history(cfg, sess, store, log)
+                with _LOCK:
+                    STATE["sync"] = dict(r, at=time.time())
+                log.info(f"同步完成：会话 {r['peers']} 个，新增标记 {r['marked']} 个，"
+                         f"累计已聊过 {r['total']} 个卖家")
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"同步历史会话失败，继续按现有基线去重：{e}")
+
         res = auto.run(cfg, sess, store, log, task, stopper=_STOP,
                        progress=on_progress, records=rows)
 
@@ -520,6 +596,8 @@ class Handler(BaseHTTPRequestHandler):
             with _LOCK:
                 return self._json({
                     "running": STATE["running"],
+                    "syncing": STATE["syncing"],
+                    "sync": STATE["sync"],
                     "started_at": STATE["started_at"],
                     "elapsed": int(time.time() - STATE["started_at"]) if STATE["running"] else 0,
                     "logs": list(STATE["logs"])[-200:],
@@ -566,7 +644,7 @@ class Handler(BaseHTTPRequestHandler):
             # 两边同时起 Chromium 抢同一个 user_data_dir 会直接崩（崩的还是后起的那个）
             if not _BROWSER_LOCK.acquire(blocking=False):
                 return self._json({"ok": False,
-                                   "error": "登录 / 退出登录正在进行，等它结束再开始"}, 409)
+                                   "error": "登录 / 退出登录 / 同步历史会话正在进行，等它结束再开始"}, 409)
             with _LOCK:
                 if STATE["running"]:
                     _BROWSER_LOCK.release()
@@ -621,6 +699,24 @@ class Handler(BaseHTTPRequestHandler):
                     _SESSION.update(phase="fail", msg=f"启动退出线程失败：{e}")
                 return self._json({"ok": False, "error": f"启动退出线程失败：{e}"}, 500)
             return self._json({"ok": True, "msg": "正在退出登录，大约 5 秒"})
+
+        if path == "/api/sync":
+            if not _BROWSER_LOCK.acquire(blocking=False):
+                return self._json({"ok": False,
+                                   "error": "任务正在运行，或另一个操作还没结束"}, 409)
+            with _LOCK:
+                STATE["error"] = ""
+                STATE["logs"].clear()
+                STATE["syncing"] = True
+            try:
+                _ensure_owner()
+                _JOBS.put(_sync_worker)
+            except Exception as e:  # noqa: BLE001
+                _BROWSER_LOCK.release()
+                with _LOCK:
+                    STATE["syncing"] = False
+                return self._json({"ok": False, "error": f"启动同步失败：{e}"}, 500)
+            return self._json({"ok": True, "msg": "正在同步历史会话，约 15~45 秒"})
 
         if path == "/api/stop":
             if _STOP is not None:

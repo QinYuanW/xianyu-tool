@@ -89,6 +89,7 @@
   .banner.show{display:block}
   .banner.err{background:rgba(255,95,95,.1);border:1px solid rgba(255,95,95,.35);color:#ffb3b3}
   .banner.warn{background:rgba(255,176,32,.08);border:1px solid rgba(255,176,32,.3);color:#ffd88a}
+  .banner.ok{background:rgba(46,204,113,.08);border:1px solid rgba(46,204,113,.32);color:#9be8bb}
   .kbd{font-family:var(--mono);background:var(--panel2);border:1px solid var(--line);
        border-radius:5px;padding:1px 5px;font-size:11px}
 
@@ -129,11 +130,13 @@
       <span class="who" id="acctText">登录态检测中…</span>
       <span class="sp"></span>
       <button id="btnLogin" title="打开浏览器核验登录态；没登录就扫码">登录 / 核验</button>
+      <button id="btnSync" title="读一遍消息页，把你在用本工具之前手动聊过的卖家补进「已聊过」基线，避免重复打招呼">同步会话</button>
       <button id="btnLogout" class="danger" title="清除 profile 里的闲鱼登录 cookie">退出</button>
     </div>
 
     <div class="bd">
       <div id="banner" class="banner err"></div>
+      <div class="hint" id="syncNote" style="margin:-4px 0 12px"></div>
 
       <div class="row1">
         <label>搜索关键词</label>
@@ -214,6 +217,16 @@
         <label>话术模板</label>
         <textarea id="template"></textarea>
         <div class="hint">可用变量：<span class="kbd">{title}</span> <span class="kbd">{price}</span></div>
+      </div>
+
+      <div class="row1">
+        <label class="chk" id="syncFirstWrap" style="display:inline-flex;margin-bottom:10px">
+          <input type="checkbox" id="sync_first"><span class="dot"></span>开跑前先同步历史会话
+        </label>
+        <div class="hint" style="margin:0 0 14px">
+          勾上则每轮开始前先读一遍消息页（约 15~45 秒），把你在手机 / 网页上手动聊过的卖家
+          也补进「已聊过」，避免重复打扰。刚同步过就不用勾，白等一次。
+        </div>
       </div>
 
       <div class="row1">
@@ -403,16 +416,23 @@ async function pollSession(){
     txt.textContent = d.msg || "浏览器已打开，请在窗口里扫码…";
   } else if (d.logged_in === true){
     bar.classList.add("ok");
-    txt.textContent = "已登录" + (d.account ? " · 尾号 " + d.account : "") + "（已核验）";
+    // 三个按钮把这一行挤窄了，「（已核验）」会被省略号吃掉，索性只留尾号：
+    // 绿点本身已经表示「浏览器实测过」，title 里还挂着上次操作的结论
+    txt.textContent = "已登录" + (d.account ? " · 尾号 " + d.account : "");
+    bar.title = "登录态已用浏览器实测核验" + (d.msg ? "｜" + d.msg : "");
   } else if (d.logged_in === false){
     bar.classList.add("bad");
-    txt.textContent = d.has_cookie === false ? "未登录 · profile 里没有登录 cookie" : "未登录";
+    txt.textContent = "未登录";
+    bar.title = d.has_cookie === false
+      ? "profile 里没有登录 cookie，点「登录 / 核验」扫码" : (d.msg || "未登录");
   } else if (d.has_cookie === true){
     bar.classList.add("wait");
-    txt.textContent = "可能有登录态 · 点「登录 / 核验」确认";
+    txt.textContent = "可能有登录态 · 点「核验」";
+    bar.title = "profile 里还有 cookie，但会话是否有效只有浏览器实测才知道";
   } else {
     bar.classList.add("bad");
-    txt.textContent = d.cookie_hint || "还没有 profile，先登录一次";
+    txt.textContent = "未登录 · 先点「登录 / 核验」";
+    bar.title = d.cookie_hint || "还没有 profile，先登录一次";
   }
 
   // 扫码/核验结束时把顶部那条提示收掉
@@ -426,7 +446,18 @@ async function pollSession(){
   // profile 会直接把浏览器开崩
   const busy = !!d.busy || !!d.running;
   $("btnLogin").disabled = busy;
+  $("btnSync").disabled = busy;
   $("btnLogout").disabled = busy || (d.logged_in === false && d.has_cookie === false);
+
+  // 上次同步的结果：常驻一行小字，省得每次都去翻日志
+  const s = d.last_sync;
+  if (s && s.at){
+    const t = new Date(s.at * 1000);
+    const hh = String(t.getHours()).padStart(2, "0");
+    const mm = String(t.getMinutes()).padStart(2, "0");
+    $("syncNote").textContent =
+      `上次同步 ${hh}:${mm}：会话 ${s.peers} 个，新增 ${s.marked} 个，累计已聊过 ${s.total} 个卖家`;
+  }
 }
 
 $("btnLogin").onclick = async () => {
@@ -467,6 +498,29 @@ $("btnLogout").onclick = async () => {
   pollSession();
 };
 
+// ---------- 同步历史会话 ----------
+// 只用一次的场景：你在这套工具之前已经在 App / 网页里手动聊过一批人，
+// 不补基线的话首轮会把他们再打扰一遍。
+let syncingSeen = false;
+$("btnSync").onclick = async () => {
+  clearBanner();
+  $("btnSync").disabled = true;
+  banner("正在读取消息页会话列表（约 15~45 秒），把你在用工具前手动聊过的卖家补进基线…", "warn");
+  let d;
+  try {
+    d = await (await fetch("/api/sync", {method: "POST"})).json();
+  } catch(e){
+    d = {ok: false, error: "请求失败：" + e};
+  }
+  if (!d.ok){
+    $("btnSync").disabled = false;
+    return banner(d.error || "同步启动失败");
+  }
+  syncingSeen = true;
+  if (!timer) timer = setInterval(poll, 1200);
+  poll();
+};
+
 setInterval(pollSession, 3000);
 pollSession();
 
@@ -492,6 +546,7 @@ $("btnStart").onclick = async () => {
     interval_sec: $("interval_sec").value,
     dry_run: $("dry_run").checked,
     dedupe_seller: $("dedupe_seller").checked,
+    sync_first: $("sync_first").checked,
   };
   const r = await fetch("/api/start", {method:"POST", headers:{"Content-Type":"application/json"},
                                        body: JSON.stringify(payload)});
@@ -524,10 +579,11 @@ async function poll(){
   try { d = await (await fetch("/api/status")).json(); } catch(e){ return; }
 
   // 状态
-  $("stateText").textContent = d.running ? "运行中" : (d.result ? "已完成" : "空闲");
-  $("statePill").classList.toggle("running", d.running);
+  $("stateText").textContent = d.running ? "运行中"
+    : (d.syncing ? "同步中" : (d.result ? "已完成" : "空闲"));
+  $("statePill").classList.toggle("running", d.running || d.syncing);
   $("elapsed").textContent = d.running ? `已跑 ${d.elapsed}s` : "";
-  document.body.classList.toggle("running", d.running);
+  document.body.classList.toggle("running", d.running || d.syncing);
 
   // 日志
   if (d.logs && d.logs.length){
@@ -541,7 +597,18 @@ async function poll(){
   // 结果：流式模式下每处理一条都会推回来，所以这里要支持「边跑边渲染」
   if (d.result) render(d.result);
   if (d.error) banner(d.error);
-  if (!d.running){
+  // 同步结束的那一拍给个结论：结果只在日志里滚过去了，很容易看不到
+  if (syncingSeen && !d.syncing){
+    syncingSeen = false;
+    const s = d.sync;
+    if (!d.error && s){
+      banner(`同步完成：会话 ${s.peers} 个，新增标记 ${s.marked} 个，`
+             + `累计已聊过 ${s.total} 个卖家（这些以后都会跳过）`, "ok");
+    }
+  }
+  if (d.running || d.syncing){
+    $("btnStart").disabled = true;   // 同步和任务一样要独占浏览器
+  } else {
     $("btnStart").disabled = false;
     $("btnStop").disabled = true;
     if (timer){ clearInterval(timer); timer = null; }
