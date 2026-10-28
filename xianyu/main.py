@@ -202,7 +202,7 @@ def do_outreach(cfg: Config, sess: "Session", store: Store, log, accepted: list[
     if limit is not None:
         cfg.outreach["max_chats_per_run"] = min(int(cfg.outreach["max_chats_per_run"]), limit)
 
-    pacer = Pacer(cfg.outreach, store.count_today("confirmed"), log)
+    pacer = Pacer(cfg.outreach, store.count_sent_today(), log)
     res = {"已发送": 0, "跳过": 0, "失败": 0}
     # 搜索卡片拿不到卖家 ID，所以「同一卖家不二次打扰」放在打开商品页那一刻判定。
     # 这里把历史已触达的卖家带进去，发送成功后再增量补进集合，避免同一次里重复打扰。

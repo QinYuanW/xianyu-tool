@@ -59,6 +59,9 @@ DEFAULTS: dict[str, Any] = {
         "max_pages": 1,          # 翻几页
         "min_interval_sec": 20,  # 两条之间的随机停留
         "max_interval_sec": 45,
+        # 标题相关性闸门：smart=只给标题沾边的卖家发；off=列表里有什么发什么。
+        # 闲鱼搜索会混进同类目但完全无关的商品（搜"数字人接口"出"三国全面战争"）。
+        "title_match": "smart",
         # 卖家去重：开 = 同一个卖家只打扰一次；关 = 只按商品走（同卖家多个商品各发一次）
         "dedupe_seller": True,
         # 前端表单的默认值。实际运行时以前端提交的为准。

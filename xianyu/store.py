@@ -311,6 +311,25 @@ class Store:
         ).fetchone()
         return int(row["c"])
 
+    # 真正把消息发出去的两种记账名：
+    #   auto_sent  auto 流水线发成功
+    #   confirmed  run 子命令里人工敲回车后发成功
+    # 当日上限必须把两者都算上。之前 Pacer 只查 "confirmed"，而 auto 流水线
+    # 写的是 "auto_sent"，于是当日计数永远是 0——max_chats_per_day 从来没拦过
+    # 任何人（2026-10-28 实测：库里当天 24 条 auto_sent，count_today 仍然返回 0）。
+    SENT_ACTIONS = ("auto_sent", "confirmed")
+
+    def count_sent_today(self) -> int:
+        """今天真正发出去几条（各条流水线合并统计）。"""
+        today = time.strftime("%Y-%m-%d")
+        marks = ",".join("?" * len(self.SENT_ACTIONS))
+        row = self.conn.execute(
+            f"SELECT COUNT(*) c FROM actions WHERE substr(ts,1,10)=? "
+            f"AND ok=1 AND action IN ({marks})",
+            (today, *self.SENT_ACTIONS),
+        ).fetchone()
+        return int(row["c"])
+
     def close(self) -> None:
         try:
             self.conn.commit()

@@ -285,6 +285,16 @@ def _session_payload(cfg) -> dict:
             d["acct"] = cfg.accounts.summary()
         except Exception as e:  # noqa: BLE001  台账坏了不该让整个状态接口 500
             d["acct"] = {"enabled": False, "error": str(e)}
+        # 登录线程卡住的自检：is_logged_in 最多 3 轮 + login_wait_sec 等待，必然有尽头。
+        # 超过上限还在 waiting，基本只可能是浏览器不响应 CDP 调用（ctx.cookies()
+        # 没有超时参数）。这种情况下页面会一直挂着「等扫码」，让人以为扫码没生效，
+        # 所以必须明说「线程卡了，去重启」，而不是继续陪它等。
+        if d.get("phase") == "waiting" and d.get("at"):
+            waited = time.time() - float(d["at"])
+            limit = float(cfg.browser.get("login_wait_sec", 180) or 180) + 90
+            if waited > limit:
+                d["msg"] = (f"登录线程卡住了（已等 {int(waited)} 秒，正常上限 {int(limit)} 秒）。"
+                            "请先关掉自动化浏览器窗口，再重启控制台。")
         # 登录/退出/同步线程一启动就把 phase 置成 waiting，前端据此锁按钮
         d["busy"] = (bool(STATE["running"]) or bool(STATE["syncing"])
                      or _SESSION["phase"] == "waiting")
@@ -529,7 +539,7 @@ def _worker(p: dict):
         task = auto.Task(
             keyword=str(p.get("keyword") or "").strip(),
             filters=filters,
-            max_send=int(p.get("max_send") or 6),
+            max_send=int(p.get("max_send") or 10),
             max_scan=int(p.get("max_scan") or 30),
             max_pages=int(p.get("max_pages") or 1),
             template=str(p.get("template") or ""),
@@ -597,11 +607,12 @@ def _worker(p: dict):
         log.info(f"任务结束：{res}；浏览器保持打开，下次任务直接复用")
 
     except BlockedError as e:
-        # 拦在聊天页时那个页面是故意留着的：滑块浮层就在上面，
+        # 拦在哪个页面，那个页面就留在那儿：滑块浮层就在上面，
         # 关掉就等于把人唯一能拖的地方也关了。所以提示要指向「去那个窗口拖」，
         # 而不是笼统的「不要重跑」——用户不知道去哪儿处理，只会反复重跑。
-        tip = ("滑块验证页已留在浏览器里，请到那个窗口拖动滑块完成验证；"
-               "过完也别马上重跑，隔 15~30 分钟再试，让风控先冷下来")
+        tip = (f"停在「{e.where}」的那个标签页已保留，请到那个窗口拖动滑块完成验证；"
+               "过完也别马上重跑，隔 15~30 分钟再试，让风控先冷下来。"
+               "如果那个窗口里根本没有滑块、页面也正常，那就是识别误判，直接重跑即可")
         with _LOCK:
             STATE["error"] = f"被风控拦截：{e.where}。{tip}"
         if log:
@@ -756,7 +767,8 @@ class Handler(BaseHTTPRequestHandler):
             with _LOCK:
                 if STATE["running"]:
                     _BROWSER_LOCK.release()
-                    return self._json({"ok": False, "error": "已经有一个任务在跑"}, 409)
+                    return self._json({"ok": False,
+                                       "error": "已经有一个任务在跑（任务在服务端跑，刷新或重开页面就能接着看进度）"}, 409)
                 STATE.update({"running": True, "started_at": time.time(), "logs": deque(maxlen=600),
                               "progress": {}, "result": None, "error": "", "params": p})
             try:
@@ -838,6 +850,11 @@ class Handler(BaseHTTPRequestHandler):
 def main(port: int | None = None) -> int:
     """argv 里可能是 `web` 或 `web 8778`，所以只认同纯数字参数，
     不能直接取 sys.argv[1]（那是子命令名，int() 会炸）。"""
+    from xianyu.console import disable_quickedit
+
+    # 先把控制台的「快速编辑」关掉：一旦这个黑窗口被人框选了文字，
+    # Windows 就停止消费输出，任何写 stdout 的线程会永久挂住——包括登录等待。
+    disable_quickedit()
     host = "127.0.0.1"
     if port is None:
         port = 8777

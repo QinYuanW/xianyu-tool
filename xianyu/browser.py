@@ -22,6 +22,7 @@ from typing import Any
 from playwright.sync_api import BrowserContext, Page, TimeoutError as PWTimeout, sync_playwright
 
 from .config import Config
+from .console import say
 from .logger import ev
 
 PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
@@ -83,15 +84,23 @@ BLOCK_JS = r"""
     if (shown) { hitFrame = src.slice(0, 120); break; }
   }
 
-  const title = document.title || '';
-  const hitTitle = /验证|拦截|访问异常|安全中心|punish/i.test(title);
-
-  const body = (document.body && document.body.innerText || '').slice(0, 3000);
+  const bodyFull = (document.body && document.body.innerText || '');
+  const body = bodyFull.slice(0, 3000);
   const hitText = /(滑动|拖动|按住).{0,8}(验证|滑块)|请完成.{0,6}验证|访问.{0,4}频繁|操作.{0,4}频繁|安全验证|人机验证|请稍后再试|点击.{0,6}验证/.test(body);
+
+  // 标题判据必须「标题短」+「正文几乎为空」同时成立，绝不能只看关键词。
+  // 踩过的坑（2026-10-28）：原来 /验证|拦截|安全中心/ 直接匹配标题，
+  // 于是商品「2026数字IC验证20多个实战项目」把整轮任务停了——那个页面
+  // 正常得很，一个有内容的商品页正文动辄几千字，而真验证页只有一两句提示。
+  const titleText = (document.title || '').trim();
+  const TITLE_BLOCK = /(安全验证|人机验证|滑块验证|滑动验证|身份验证|验证码|访问受限|访问异常|请求异常|禁止访问|punish|access denied|security check|captcha)/i;
+  const hitTitle = titleText.length > 0 && titleText.length <= 24
+                   && TITLE_BLOCK.test(titleText) && bodyFull.length < 800;
 
   return {
     url,
-    title,
+    title: titleText,
+    bodyLen: bodyFull.length,
     hitUrl,
     hitDom,
     hitFrame,
@@ -324,6 +333,9 @@ class Session:
         # cfg.accounts.register() 会让 cfg.user_data_dir 指向账号目录，
         # 那时浏览器还开在旧路径上，再去读 cfg 就指错地方了（cookie 探针会失灵）。
         self.profile_dir: Path | None = None
+        # 最近一次 is_logged_in() 的判定理由。调用方（控制台/日志）要能看到
+        # 「到底是没 cookie，还是页面把人踢回登录页」——否则只能靠猜。
+        self.last_login_note = ""
         self.retry = Retry(log)
 
     # ---------- 生命周期 ----------
@@ -581,22 +593,42 @@ class Session:
                 return False
             return sum(1 for m in self.LOGGED_OUT_MARKERS if m in body) >= 2
 
-    def is_logged_in(self) -> bool:
+    def is_logged_in(self, rounds: int = 3) -> bool:
         """完整判定：unb cookie → 是否被踢回登录页 → 页面上还有没有登录弹窗。
 
         会打开一次 /im，所以只适合在「进入业务前」调用，不要放进轮询。
+
+        为什么要「最多三轮、一轮比一轮等得久」，而不是看一眼就下结论：
+        持久化 profile 冷启动后第一次打开 /im，顶栏会先把「登录」入口渲染出来，
+        等服务端把用户信息拉回来才换成头像。固定等 2 秒在冷机上经常抢在切换之前，
+        于是「明明登录着」被判成未登录，接着开始等一个根本不用扫的码——
+        2026-10-28 的现场就是这样：浏览器停在正常的聊天页，控制台却一直要求扫码。
+
+        last_login_note 记下判定理由，由调用方写进日志，
+        免得下次再出现「到底为什么判我未登录」却无从下手。
         """
         if not self.has_login_cookie():
+            self.last_login_note = "profile 里没有 unb cookie"
             return False
         p = self.page
-        try:
-            p.goto(self.cfg.browser["login_check_url"], wait_until="domcontentloaded")
-            p.wait_for_timeout(2000)
-        except PWTimeout:
-            return False
-        if any(k in p.url for k in ("login", "passport")):
-            return False
-        return not self._logged_out_ui(p)
+        reason = ""
+        for i in range(max(1, int(rounds))):
+            try:
+                p.goto(self.cfg.browser["login_check_url"], wait_until="domcontentloaded")
+                p.wait_for_timeout(2000 + 1500 * i)      # 2s / 3.5s / 5s
+            except PWTimeout:
+                reason = "打开 /im 超时"
+                continue
+            if any(k in p.url for k in ("login", "passport")):
+                reason = f"被踢回登录页（{p.url[:60]}）"
+                continue
+            if self._logged_out_ui(p):
+                reason = "页面上还挂着登录入口/登录弹窗"
+                continue
+            self.last_login_note = f"已登录（第 {i + 1} 轮确认）"
+            return True
+        self.last_login_note = f"{reason or '判定失败'}，{rounds} 轮都一样"
+        return False
 
     def verify_login(self) -> bool:
         """登录后的硬验证：独立标签打开 /im，确认没有登录弹窗。
@@ -652,26 +684,37 @@ class Session:
             p.goto("https://www.goofish.com/", wait_until="domcontentloaded")
             p.wait_for_timeout(1500)
 
-        ev(self.log, "login_required", "需要在打开的浏览器里扫码登录")
-        print("\n" + "=" * 62)
-        print(" 请在已弹出的浏览器窗口里用【闲鱼 App】扫码登录")
-        print(" · 扫码后还要在手机端点「确认登录」")
-        print(" · 没看到二维码的话，点页面右上角「登录」再扫")
-        print(f" · 最长等待 {self.cfg.browser['login_wait_sec']} 秒，登录成功自动继续")
-        print(" · 登录成功前窗口不会关闭，也不用管控制台")
-        print("=" * 62 + "\n")
+        ev(self.log, "login_required",
+           "需要在打开的浏览器里扫码登录"
+           + (f"（判定依据：{self.last_login_note}）" if self.last_login_note else ""))
+        # 这里必须用非阻塞输出：一旦控制台被人选住文字，print 会永久挂住，
+        # 扫描循环连启动的机会都没有（2026-10-28 的真实故障）。
+        say("\n" + "=" * 62 + "\n"
+            " 请在已弹出的浏览器窗口里用【闲鱼 App】扫码登录\n"
+            " · 扫码后还要在手机端点「确认登录」\n"
+            " · 没看到二维码的话，点页面右上角「登录」再扫\n"
+            f" · 最长等待 {self.cfg.browser['login_wait_sec']} 秒，登录成功自动继续\n"
+            " · 登录成功前窗口不会关闭，也不用管控制台\n"
+            + "=" * 62 + "\n")
 
         deadline = time.time() + int(self.cfg.browser["login_wait_sec"])
         while time.time() < deadline:
             p.wait_for_timeout(1500)
             try:
-                # 只查 unb 和当前 URL，绝不在这里跳转
-                if not self.has_login_cookie() or any(k in p.url for k in ("login", "passport")):
+                # 先看页面（evaluate / locator 都带超时），最后才读一次 cookie。
+                # 顺序不能反：ctx.cookies() 没有超时参数，浏览器一旦不响应，
+                # 这个循环会静默卡死到天荒地老（2026-10-28 现场等了 10 分钟没动，
+                # 页面明明停在正常的聊天页）。
+                if any(k in p.url for k in ("login", "passport")):
                     continue
                 # 光有 cookie 不算数：必须看到登录弹窗消失
-                p.wait_for_timeout(2000)  # 让页面把跳转和首屏请求走完
                 if self._logged_out_ui(p, probe=2500):
                     continue              # 弹窗还在，继续等（可能只是刚扫完还没跳）
+                p.wait_for_timeout(1500)  # 让页面把跳转和首屏请求走完
+                if self._logged_out_ui(p, probe=2500):
+                    continue
+                if not self.has_login_cookie():
+                    continue
                 ev(self.log, "login_ok", "扫码登录成功，unb 已下发，登录态写入 profile",
                    cookie=self.LOGIN_COOKIE)
                 # 会话激活后再多停一会儿，别急着关浏览器——
@@ -712,7 +755,8 @@ class Session:
             if info.get("hitFrame"):
                 why.append(f"出现验证 iframe {info['hitFrame'][:60]}")
             if info.get("hitTitle"):
-                why.append(f"页面标题为「{info['title'][:30]}」")
+                why.append(f"页面标题为「{str(info.get('title'))[:24]}」"
+                           f"、正文仅 {info.get('bodyLen', 0)} 字")
             if info.get("hitText"):
                 why.append("正文出现验证话术")
             ev(self.log, "blocked",

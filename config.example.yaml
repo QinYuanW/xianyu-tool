@@ -60,7 +60,9 @@ global:
 # ---------- 3. 触达节奏 ----------
 outreach:
   enabled: true
-  max_chats_per_run: 6         # 单次运行最多发起几个会话
+  # 单次上限的兜底值。控制台的「最多发送」/命令行 --limit 才是生效口径，
+  # 这里只在两者都没给时兜底。
+  max_chats_per_run: 10
   max_chats_per_day: 20        # 当日累计上限（跨进程累计，存在 sqlite 里）
   min_interval_sec: 45         # 相邻两次操作的最短间隔
   max_interval_sec: 120        # 最长间隔，实际取 [min, max] 随机值
@@ -79,8 +81,10 @@ outreach:
 # ---------- 3.5 全自动模式 ----------
 # auto 子命令与 web 控制台共用这一段。
 auto:
-  max_send: 6                  # 单次最多发出几条
+  max_send: 10                 # 单次最多发出几条（控制台「最多发送」的初始值）
   max_scan: 30                 # 单次最多查看几个商品
+  # 标题相关性闸门：smart=只给标题沾边的卖家发（默认）；off=列表里有什么发什么
+  title_match: smart
   max_pages: 1                 # 翻几页（每页都会重新应用筛选，不会丢条件）
   min_interval_sec: 20         # 两条消息之间的随机停留
   max_interval_sec: 45

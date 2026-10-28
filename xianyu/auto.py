@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Callable
@@ -140,6 +141,53 @@ def _hold(cfg: Config, task: "Task") -> float:
     return max(0.0, float((cfg.auto or {}).get("draft_hold_sec") or 0))
 
 
+# 关键词切词：空格、竖线、斜杠、顿号、逗号、分号、加号都当分隔符。
+# 「数字人接口」「数字人 接口」「数字人|接口」三种写法结果一致。
+_KW_SPLIT = re.compile(r"[\s|/、,，;；+]+")
+_CJK = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _keyword_tokens(keyword: str) -> list[str]:
+    return [t for t in _KW_SPLIT.split((keyword or "").strip()) if t]
+
+
+def title_relevant(title: str, keyword: str, window: int = 3) -> bool:
+    """标题是不是真的跟关键词沾边。
+
+    闲鱼搜索是「宽匹配」而不是精确匹配：搜「数字人接口」，结果页会混进
+    「三国全面战争」「Mastercam SDK」「麦序机器人源码」——因为它们在闲鱼的
+    类目里同属「软件/源码/资源」。原来只要卡片进了列表就会点开打招呼，
+    等于给一堆完全无关的卖家群发（2026-10-28 现场：6 条里 4 条不相关）。
+
+    规则（宁可放宽，也不能把真命中的漏掉）：
+      - 关键词按空格/竖线/顿号/逗号切词
+      - 中文词：长度 ≤ window 就整词匹配；超过 window 就滑窗口，
+        命中任意一段即算相关——「数字人接口」的窗口是「数字人/字人接/人接口」，
+        标题「智能AI数字人口播本地生成工具」命中「数字人」，通过
+      - 英文/数字词：整词匹配，不滑窗——"iPh"/"Pho" 这种碎片只会误放
+      - 标题为空时一律放行（判不了就别擅自替人决定）
+    """
+    t = (title or "").casefold()
+    if not t:
+        return True
+    toks = _keyword_tokens(keyword)
+    if not toks:
+        return True
+    for tok in toks:
+        tl = tok.casefold()
+        if _CJK.search(tl):
+            if len(tl) <= window:
+                if tl in t:
+                    return True
+            else:
+                for i in range(len(tl) - window + 1):
+                    if tl[i:i + window] in t:
+                        return True
+        elif len(tl) >= 2 and tl in t:
+            return True
+    return False
+
+
 def run(
     cfg: Config,
     sess: Session,
@@ -157,7 +205,7 @@ def run(
     """
     stopper = stopper or Stopper()
     out: list[dict] = records if records is not None else []
-    res = {"扫描": 0, "已聊过跳过": 0, "已发送": 0, "发送失败": 0,
+    res = {"扫描": 0, "不相关跳过": 0, "已聊过跳过": 0, "已发送": 0, "发送失败": 0,
            "已填话术": 0, "历史已处理": 0, "停止原因": ""}
 
     template = task.template or cfg.outreach["message_template"]
@@ -168,7 +216,12 @@ def run(
     # 那个函数只认「集合里有没有」，空集是最不容易出错的表达。
     contacted = _contacted_sellers(store) if task.dedupe_seller else set()
     handled = _handled_items(store)
-    pacer = Pacer(cfg.outreach, store.count_today("confirmed"), log)
+    pacer = Pacer(cfg.outreach, store.count_sent_today(), log,
+                  run_limit=task.max_send)
+    # 标题过滤：默认开。关掉就是「列表里有什么就发什么」——只有在你明知
+    # 闲鱼会混进无关商品、且你确实想发给它们时才该关。
+    title_gate = str((cfg.auto or {}).get("title_match", "smart")).lower() not in (
+        "off", "false", "0", "none", "")
     lo, hi = _interval(cfg, dry_run=task.dry_run, override=task.interval_sec)
     hold = _hold(cfg, task)
     sent_this_run = 0
@@ -198,6 +251,18 @@ def run(
            f"试跑模式：填完话术停留 {hold:.1f}s 让你看清，然后自动返回列表、进下一条；"
            f"两条之间 {lo:.0f}–{hi:.0f}s。全程不会点「发 送」。")
 
+    # 到底能发几条，只能有一个数说了算。以前 config 的 max_chats_per_run
+    # 会在暗处先拦一刀，表单填 10 也照样停在 6（日志只写「已达单次运行
+    # 上限 6」），用户根本看不出是被哪条配置卡的。现在把口径写明。
+    cap_cfg = int((cfg.outreach or {}).get("max_chats_per_run") or 0)
+    cap_day = int((cfg.outreach or {}).get("max_chats_per_day") or 0)
+    used_day = store.count_sent_today()
+    ev(log, "auto_cap",
+       f"本次上限：最多发 {task.max_send} 条（以表单/--limit 为准）；"
+       f"当日额度 {used_day}/{cap_day or '不限'}"
+       + (f"；config 的 max_chats_per_run={cap_cfg} 只做兜底，不再拦你"
+          if cap_cfg and cap_cfg != task.max_send else ""))
+
     def _tick(**kw) -> None:
         if progress:
             progress({**res, **kw})
@@ -210,6 +275,10 @@ def run(
        "已分标签页：一个停在搜索结果，一个负责逐条点进去（你可以同时看到两边）")
 
     stop_all = False
+    # 被风控拦住时，出问题的那个页面必须原样留给人过验证——滑块的入口就在那儿。
+    # 之前 finally 里无条件 close_work_tab()，提示还写着「页面已保留」，
+    # 结果用户跑去看只剩一个搜索页（2026-10-28 现场就是这样）。
+    keep_pages = False
     try:
         for page_no in range(1, max(1, int(task.max_pages)) + 1):
             if stopper.stopped:
@@ -256,6 +325,16 @@ def run(
                         ev(log, "auto_skip_item", f"商品 {iid} 之前处理过，跳过")
                         continue
 
+                    # ---- 相关性：闲鱼搜索结果很杂，标题不沾边的直接放过 ----
+                    # 不打开聊天页、不发消息。只记一条日志和一个计数，
+                    # 这样「为什么只发了 3 条」在界面上就能自己解释清楚。
+                    if title_gate and not title_relevant(it.get("title"), task.keyword):
+                        res["不相关跳过"] += 1
+                        ev(log, "auto_skip_irrelevant",
+                           f"标题跟「{task.keyword}」不沾边，跳过（不发消息）："
+                           f"{(it.get('title') or '')[:34]}")
+                        continue
+
                     # ---- 节奏：第一条不等待，之后随机长间隔 ----
                     if sent_this_run > 0 or n_seen > 1:
                         delay = random.uniform(lo, hi)
@@ -276,14 +355,15 @@ def run(
                             it, draft, contacted, send=not task.dry_run,
                             hold=hold)
                     except BlockedError as e:
-                        # 被拦的聊天页**故意不关**：验证浮层就在那个页面上，
+                        # 被拦的页面**故意不关**：验证浮层就在那个页面上，
                         # 关掉等于把「你去拖一下滑块」的唯一入口也关了，
                         # 用户还得自己重新点开商品找回来。留着它，人可以直接拖。
                         blocked_here = True
+                        keep_pages = True
                         ev(log, "blocked", f"被风控拦住：{e}", level=40)
                         ev(log, "blocked_page_kept",
-                           "被拦的聊天页已保留（没关），可直接在那个窗口拖动滑块完成验证；"
-                           "过完等 15~30 分钟再重跑，让风控先冷下来",
+                           f"被拦的页面（{e.where}）已保留（没关），可直接在那个窗口拖动滑块"
+                           "完成验证；过完等 15~30 分钟再重跑，让风控先冷下来",
                            level=logging.ERROR)
                         res["停止原因"] = "被风控拦截"
                         raise
@@ -388,8 +468,14 @@ def run(
 
             if stop_all or stopper.stopped:
                 break
+    except BlockedError:
+        # 拦在检索/列表页时也会从生成器里冒上来，同样要留住现场
+        keep_pages = True
+        raise
     finally:
-        sess.close_work_tab()
+        # 只有「正常收尾」才关工作页；被拦时留着让人去拖滑块
+        if not keep_pages:
+            sess.close_work_tab()
 
     ev(log, "auto_done", "自动模式结束", **{k: str(v) for k, v in res.items()})
     return res

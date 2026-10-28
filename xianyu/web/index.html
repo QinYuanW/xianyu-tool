@@ -80,7 +80,7 @@
   .sub{color:#6b7387;font-size:11px}
   a{color:#8ab4ff;text-decoration:none} a:hover{text-decoration:underline}
 
-  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(104px,1fr));gap:10px;margin-bottom:14px}
   .stat{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
   .stat b{display:block;font-size:20px;line-height:1.3}
   .stat span{font-size:11px;color:var(--muted)}
@@ -192,7 +192,7 @@
       <div class="row">
         <div>
           <label>最多发送（条）</label>
-          <input id="max_send" type="number" value="6" min="1" max="30">
+          <input id="max_send" type="number" value="10" min="1" max="30">
         </div>
         <div>
           <label>最多查看（个）</label>
@@ -362,7 +362,7 @@ fetch("/api/config").then(r => r.json()).then(d => {
   if (d.template) $("template").value = d.template.trim();
   const f = (d.auto && d.auto.filters) || {};
   if (d.auto){
-    $("max_send").value = d.auto.max_send ?? 6;
+    $("max_send").value = d.auto.max_send ?? 10;
     $("max_scan").value = d.auto.max_scan ?? 30;
     $("max_pages").value = d.auto.max_pages ?? 1;
     $("dedupe_seller").checked = d.auto.dedupe_seller !== false;
@@ -543,6 +543,11 @@ $("btnSync").onclick = async () => {
 setInterval(pollSession, 3000);
 pollSession();
 
+// 刷新页面不该丢现场：任务/登录/同步都跑在服务端，前端只是块屏。
+// 页面一打开就先接一次状态（日志、进度、结果表全是服务端 STATE 里的），
+// 如果发现压根没在跑，poll() 会自己把定时器停掉，所以这里无脑开一个即可。
+startPoll();
+
 
 // ---------- 启动 / 停止 ----------
 $("btnStart").onclick = async () => {
@@ -558,7 +563,7 @@ $("btnStart").onclick = async () => {
     time: $("time").value,
     order: $("order").value,
     checks: [...document.querySelectorAll("#checks input:checked")].map(i => i.value),
-    max_send: +$("max_send").value || 6,
+    max_send: +$("max_send").value || 10,
     max_scan: +$("max_scan").value || 30,
     max_pages: +$("max_pages").value || 1,
     template: $("template").value,
@@ -652,6 +657,9 @@ function render(result){
     ["失败", s["发送失败"] ?? 0],
   ];
   if ((s["已填话术"] ?? 0) > 0) cells[1] = ["已填未发", s["已填话术"]];
+  // 标题不沾边的商品会在打开聊天页之前就被跳过（闲鱼搜索会混进同类目
+  // 但完全无关的东西）。只在真的有跳过时才多显示一格，不占位置。
+  if ((s["不相关跳过"] ?? 0) > 0) cells.push(["不相关跳过", s["不相关跳过"]]);
   $("stats").innerHTML = cells.map(([k,v]) =>
     `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join("");
 
