@@ -48,8 +48,11 @@ class Task:
     keyword: str
     filters: dict = field(default_factory=dict)
     max_send: int = 10          # 本次最多发出几条
-    max_scan: int = 30          # 本次最多查看几个商品（防止空转翻到底）
-    max_pages: int = 1          # 翻几页
+    # 下面两个是「看多少」的保护，0 = 自动按 max_send 推算。
+    # 人只需要回答「我想发几条」，「要看多少个才够」是程序该算的事：
+    # 列表里总有一堆会被跳过的（聊过的、标题不相关的），按发送数给余量更准。
+    max_scan: int = 0           # 0 = 自动
+    max_pages: int = 0          # 0 = 自动
     template: str = ""          # 空 = 用 config 里的默认话术
     dry_run: bool = False       # 只填不发
     dedupe_seller: bool = True  # 卖家去重：聊过的不再发
@@ -132,6 +135,29 @@ def _interval(cfg: Config, dry_run: bool = False,
     lo = float(a.get("min_interval_sec") or 10)
     hi = max(lo, float(a.get("max_interval_sec") or 10))
     return lo, hi
+
+
+def _scope(max_send: int, max_scan: int, max_pages: int) -> tuple[int, int, str]:
+    """把「最多查看几个商品 / 翻几页」算出来。填 0 = 自动。
+
+    人只需要回答一个问题：这次想发几条。要看多少个才够，取决于列表里有多
+    少是废的——聊过的老客户、标题跟关键词不沾边的商品。这些都不发消息，
+    但都得滚过去才知道。2026-10-28 实测：扫 16 个才发出 6 条（10 个是聊过
+    的），命中率约 1/3。所以按「目标条数 × 5」给余量，最少 15 个，
+    免得想发 1 条却只扫 3 个就停。
+    翻页按一页 30 个卡片估，最多 5 页——再往下翻风控明显变严，而多出来的
+    基本是同一批商品的重复投放。
+    """
+    scan = int(max_scan or 0)
+    pages = int(max_pages or 0)
+    notes: list[str] = []
+    if scan <= 0:
+        scan = max(15, min(300, int(max_send or 10) * 5))
+        notes.append(f"看 {scan} 个（自动：{max_send} 条 ×5）")
+    if pages <= 0:
+        pages = max(1, min(5, -(-scan // 30)))
+        notes.append(f"翻 {pages} 页（自动：每页按 30 个算）")
+    return scan, pages, "，".join(notes)
 
 
 def _hold(cfg: Config, task: "Task") -> float:
@@ -224,8 +250,10 @@ def run(
         "off", "false", "0", "none", "")
     lo, hi = _interval(cfg, dry_run=task.dry_run, override=task.interval_sec)
     hold = _hold(cfg, task)
+    # 范围：留空就按「想发几条」自动推，日志里写明推出来的数
+    scan_cap, page_cap, scope_note = _scope(task.max_send, task.max_scan, task.max_pages)
     sent_this_run = 0
-    n_seen = 0          # 跨页累计「已查看」条数，用来对照 max_scan
+    n_seen = 0          # 跨页累计「已查看」条数，用来对照 scan_cap
 
     # 连续失败熔断。安全验证有两种形态：能认出来的（抛 BlockedError 立刻停）
     # 和认不出来的（页面变了、被降级成一个没有输入框的页面）。后者如果只记账
@@ -258,8 +286,8 @@ def run(
     cap_day = int((cfg.outreach or {}).get("max_chats_per_day") or 0)
     used_day = store.count_sent_today()
     ev(log, "auto_cap",
-       f"本次上限：最多发 {task.max_send} 条（以表单/--limit 为准）；"
-       f"当日额度 {used_day}/{cap_day or '不限'}"
+       f"本次最多发 {task.max_send} 条；当日额度 {used_day}/{cap_day or '不限'}；"
+       f"范围：{scope_note or f'看 {scan_cap} 个、翻 {page_cap} 页（手动填的）'}"
        + (f"；config 的 max_chats_per_run={cap_cfg} 只做兜底，不再拦你"
           if cap_cfg and cap_cfg != task.max_send else ""))
 
@@ -280,7 +308,7 @@ def run(
     # 结果用户跑去看只剩一个搜索页（2026-10-28 现场就是这样）。
     keep_pages = False
     try:
-        for page_no in range(1, max(1, int(task.max_pages)) + 1):
+        for page_no in range(1, max(1, page_cap) + 1):
             if stopper.stopped:
                 res["停止原因"] = "用户停止"
                 break
@@ -288,7 +316,7 @@ def run(
             # max_items 放一点余量：滚动过程中会看到重复/已处理的，
             # 卡死在 max_scan 上会导致「看了 30 个但一个都没发」。
             gen = sess.iter_search(task.keyword, page_no, task.filters,
-                                   max_items=int(task.max_scan) * 3 + 10)
+                                   max_items=scan_cap * 3 + 10)
             try:
                 for it in gen:
                     if stopper.stopped:
@@ -308,9 +336,9 @@ def run(
                         res["停止原因"] = f"已达本次上限 {task.max_send}"
                         stop_all = True
                         break
-                    if n_seen >= int(task.max_scan):
-                        ev(log, "auto_scan_limit", f"已查看 {task.max_scan} 个商品，停止")
-                        res["停止原因"] = f"已查看 {task.max_scan} 个商品"
+                    if n_seen >= scan_cap:
+                        ev(log, "auto_scan_limit", f"已查看 {scan_cap} 个商品，停止")
+                        res["停止原因"] = f"已查看 {scan_cap} 个商品"
                         stop_all = True
                         break
 

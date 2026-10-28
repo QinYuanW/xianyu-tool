@@ -25,6 +25,13 @@
   label{display:block;font-size:12px;color:var(--muted);margin:0 0 6px}
   .row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
   .row1{display:block;margin-bottom:14px}
+  /* 「最多查看 / 翻几页」收进折叠区：这两个是程序该算的，不该占主表单的位置 */
+  .adv{margin-bottom:14px;padding:9px 12px;border:1px solid var(--line);
+       border-radius:9px;background:var(--panel2)}
+  .adv>summary{cursor:pointer;font-size:12px;color:var(--muted);list-style:none}
+  .adv>summary::-webkit-details-marker{display:none}
+  .adv>summary:before{content:"▸ ";color:var(--accent)}
+  .adv[open]>summary:before{content:"▾ "}
   input,select,textarea{width:100%;background:var(--panel2);color:var(--text);
     border:1px solid var(--line);border-radius:8px;padding:9px 10px;font-size:13px;
     font-family:inherit;outline:none}
@@ -189,22 +196,31 @@
         <div class="checks" id="checks"></div>
       </div>
 
-      <div class="row">
-        <div>
-          <label>最多发送（条）</label>
-          <input id="max_send" type="number" value="10" min="1" max="30">
-        </div>
-        <div>
-          <label>最多查看（个）</label>
-          <input id="max_scan" type="number" value="30" min="1" max="200">
+      <div class="row1">
+        <label>最多发送（条）</label>
+        <input id="max_send" type="number" value="10" min="1" max="30">
+        <div class="hint">
+          只需要填这一个：这次想成功发出几条。要扫多少个商品、翻几页，程序按它自己算。
         </div>
       </div>
 
-      <div class="row1">
-        <label>翻页数</label>
-        <input id="max_pages" type="number" value="1" min="1" max="10">
-        <div class="hint">每翻一页都会重新应用上面的筛选，不会出现「第 2 页没过滤」。</div>
-      </div>
+      <details class="adv">
+        <summary>高级：范围限制（留空 = 自动）</summary>
+        <div class="row" style="margin-top:10px">
+          <div>
+            <label>最多查看（个）</label>
+            <input id="max_scan" type="number" min="0" max="300" placeholder="自动">
+          </div>
+          <div>
+            <label>翻几页</label>
+            <input id="max_pages" type="number" min="0" max="10" placeholder="自动">
+          </div>
+        </div>
+        <div class="hint">
+          留空就行。默认按「最多发送 × 5」算要滚过多少个商品（最少 15 个），
+          再按每页 30 个折算页数（最多 5 页）。翻页会重新应用上面的筛选，不会丢条件。
+        </div>
+      </details>
 
       <div class="row1">
         <label>发送间隔（秒）</label>
@@ -363,8 +379,9 @@ fetch("/api/config").then(r => r.json()).then(d => {
   const f = (d.auto && d.auto.filters) || {};
   if (d.auto){
     $("max_send").value = d.auto.max_send ?? 10;
-    $("max_scan").value = d.auto.max_scan ?? 30;
-    $("max_pages").value = d.auto.max_pages ?? 1;
+    // 0 = 自动，输入框保持空白（placeholder 写着「自动」）
+    $("max_scan").value = d.auto.max_scan || "";
+    $("max_pages").value = d.auto.max_pages || "";
     $("dedupe_seller").checked = d.auto.dedupe_seller !== false;
     HOLD = d.auto.draft_hold_sec ?? 2;
     PLO = d.auto.preview_min_interval_sec ?? 3;
@@ -564,8 +581,8 @@ $("btnStart").onclick = async () => {
     order: $("order").value,
     checks: [...document.querySelectorAll("#checks input:checked")].map(i => i.value),
     max_send: +$("max_send").value || 10,
-    max_scan: +$("max_scan").value || 30,
-    max_pages: +$("max_pages").value || 1,
+    max_scan: +$("max_scan").value || 0,
+    max_pages: +$("max_pages").value || 0,
     template: $("template").value,
     interval_sec: $("interval_sec").value,
     dry_run: $("dry_run").checked,

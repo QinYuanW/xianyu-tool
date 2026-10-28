@@ -343,8 +343,8 @@ def do_auto(cfg: Config, sess: "Session", store: Store, log, only: list[str] | N
         keyword=kw,
         filters=filters,
         max_send=int(max_send),
-        max_scan=args.scan or int(cfg.auto.get("max_scan") or 30),
-        max_pages=args.pages or int(cfg.auto.get("max_pages") or 1),
+        max_scan=args.scan or int(cfg.auto.get("max_scan") or 0),
+        max_pages=args.pages or int(cfg.auto.get("max_pages") or 0),
         template=args.template,
         dry_run=args.dry_run,
         hold_sec=args.hold,
@@ -416,8 +416,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--time", default="", help="时间：最新|1天内|3天内|7天内|14天内")
     ap.add_argument("--order", default="", help="价格方向：价格从低到高|价格从高到低")
     ap.add_argument("--checks", default="", help="勾选项，逗号分隔：个人闲置,包邮")
-    ap.add_argument("--pages", type=int, default=0, help="翻几页（默认取 config.auto.max_pages）")
-    ap.add_argument("--scan", type=int, default=0, help="最多查看几个商品（默认 config.auto.max_scan）")
+    ap.add_argument("--pages", type=int, default=0, help="翻几页（默认自动，按 --limit 推算）")
+    ap.add_argument("--scan", type=int, default=0, help="最多查看几个商品（默认自动，按 --limit 推算）")
     ap.add_argument("--template", default="", help="临时替换话术模板")
     ap.add_argument("--dry-run", action="store_true", help="只填话术不发送（先看效果）")
     ap.add_argument("--hold", type=float, default=None,

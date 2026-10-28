@@ -55,8 +55,9 @@ DEFAULTS: dict[str, Any] = {
     # 全自动模式（auto 子命令 / 前端页面）专用
     "auto": {
         "max_send": 10,          # 单次最多发出几条
-        "max_scan": 30,          # 单次最多查看几个商品
-        "max_pages": 1,          # 翻几页
+        # 0 = 自动：按 max_send 推（扫描量 ≈ 发送数 ×5，页数 ≈ 每页 30 个）
+        "max_scan": 0,
+        "max_pages": 0,
         "min_interval_sec": 20,  # 两条之间的随机停留
         "max_interval_sec": 45,
         # 标题相关性闸门：smart=只给标题沾边的卖家发；off=列表里有什么发什么。

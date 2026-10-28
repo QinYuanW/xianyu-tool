@@ -82,10 +82,10 @@ outreach:
 # auto 子命令与 web 控制台共用这一段。
 auto:
   max_send: 10                 # 单次最多发出几条（控制台「最多发送」的初始值）
-  max_scan: 30                 # 单次最多查看几个商品
+  max_scan: 0                  # 0 = 自动（按 max_send 推算：发送数 ×5，最少 15 个）
   # 标题相关性闸门：smart=只给标题沾边的卖家发（默认）；off=列表里有什么发什么
   title_match: smart
-  max_pages: 1                 # 翻几页（每页都会重新应用筛选，不会丢条件）
+  max_pages: 0                 # 0 = 自动（每页按 30 个算，最多 5 页）
   min_interval_sec: 20         # 两条消息之间的随机停留
   max_interval_sec: 45
   max_consecutive_fail: 3      # 连续撞到同一类失败几次就自动停手（防验证页上空转）

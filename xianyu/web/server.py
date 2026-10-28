@@ -540,8 +540,9 @@ def _worker(p: dict):
             keyword=str(p.get("keyword") or "").strip(),
             filters=filters,
             max_send=int(p.get("max_send") or 10),
-            max_scan=int(p.get("max_scan") or 30),
-            max_pages=int(p.get("max_pages") or 1),
+            # 留空就是 0 = 自动按 max_send 推算（看多少、翻几页）
+            max_scan=int(_num(p, "max_scan") or 0),
+            max_pages=int(_num(p, "max_pages") or 0),
             template=str(p.get("template") or ""),
             dry_run=bool(p.get("dry_run")),
             # 表单里是个开关，不传时按 config 的默认值来。
