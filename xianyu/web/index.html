@@ -200,25 +200,26 @@
         <label>最多发送（条）</label>
         <input id="max_send" type="number" value="10" min="1" max="30">
         <div class="hint">
-          只需要填这一个：这次想成功发出几条。要扫多少个商品、翻几页，程序按它自己算。
+          只需要填这一个。程序会一直往下翻，发够这个数才停。
         </div>
       </div>
 
       <details class="adv">
-        <summary>高级：范围限制（留空 = 自动）</summary>
+        <summary>高级：范围限制（留空 = 不限）</summary>
         <div class="row" style="margin-top:10px">
           <div>
             <label>最多查看（个）</label>
-            <input id="max_scan" type="number" min="0" max="300" placeholder="自动">
+            <input id="max_scan" type="number" min="0" max="1000" placeholder="不限">
           </div>
           <div>
             <label>翻几页</label>
-            <input id="max_pages" type="number" min="0" max="10" placeholder="自动">
+            <input id="max_pages" type="number" min="0" max="20" placeholder="不限">
           </div>
         </div>
         <div class="hint">
-          留空就行。默认按「最多发送 × 5」算要滚过多少个商品（最少 15 个），
-          再按每页 30 个折算页数（最多 5 页）。翻页会重新应用上面的筛选，不会丢条件。
+          留空就不用管。只有两种情况会提前收手：连续 3 页一个能发的都没有
+          （说明这个词基本挖完了），或者碰到了 20 页 / 1000 个的保险上限。
+          翻页会重新应用上面的筛选，不会出现「第 2 页没过滤」。
         </div>
       </details>
 

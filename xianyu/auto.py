@@ -137,27 +137,37 @@ def _interval(cfg: Config, dry_run: bool = False,
     return lo, hi
 
 
-def _scope(max_send: int, max_scan: int, max_pages: int) -> tuple[int, int, str]:
-    """把「最多查看几个商品 / 翻几页」算出来。填 0 = 自动。
+# 下面三个是「停不下来」的保险，不是给人调的业务参数。
+# 业务上的停止条件只有一个：发够了（或者列表真的到底了）。
+HARD_MAX_PAGES = 20         # 一个词在闲鱼一般翻不到 20 页
+HARD_MAX_SCAN = 1000        # 单个词最多滚过多少个商品
+EMPTY_PAGE_LIMIT = 3        # 连续几页一条都没发出去就算挖完了
 
-    人只需要回答一个问题：这次想发几条。要看多少个才够，取决于列表里有多
-    少是废的——聊过的老客户、标题跟关键词不沾边的商品。这些都不发消息，
-    但都得滚过去才知道。2026-10-28 实测：扫 16 个才发出 6 条（10 个是聊过
-    的），命中率约 1/3。所以按「目标条数 × 5」给余量，最少 15 个，
-    免得想发 1 条却只扫 3 个就停。
-    翻页按一页 30 个卡片估，最多 5 页——再往下翻风控明显变严，而多出来的
-    基本是同一批商品的重复投放。
+
+def _scope(max_scan: int, max_pages: int) -> tuple[int, int, str]:
+    """范围限制。填 0 = 不限制：一直往下找，直到发够条数或列表到底。
+
+    为什么默认不限：人只会问「这次想发 10 条」，那程序就该去找够 10 个能发
+    的人，而不是「看 50 个就收手」——列表里聊过的、标题不相关的一多，
+    固定扫描量会导致一条都没发出去，还得人再点一次开始。
+
+    留两道兜底，防的是真的停不下来：
+      · 最多 20 页 / 1000 个商品（同一个词很少能翻这么深）
+      · 连续 3 页一条都没发出去就停 —— 页面上的卖家要么聊过、要么不相关，
+        再翻只是把同一批人又看一遍，既慢又在给风控喂料
     """
-    scan = int(max_scan or 0)
-    pages = int(max_pages or 0)
-    notes: list[str] = []
-    if scan <= 0:
-        scan = max(15, min(300, int(max_send or 10) * 5))
-        notes.append(f"看 {scan} 个（自动：{max_send} 条 ×5）")
-    if pages <= 0:
-        pages = max(1, min(5, -(-scan // 30)))
-        notes.append(f"翻 {pages} 页（自动：每页按 30 个算）")
-    return scan, pages, "，".join(notes)
+    scan = int(max_scan or 0) or HARD_MAX_SCAN
+    pages = int(max_pages or 0) or HARD_MAX_PAGES
+    if not max_scan and not max_pages:
+        note = (f"不限（发够即停；保险 {HARD_MAX_PAGES} 页 / {HARD_MAX_SCAN} 个，"
+                f"连续 {EMPTY_PAGE_LIMIT} 页空转也停）")
+    elif not max_scan:
+        note = f"看多少个不限（保险 {HARD_MAX_SCAN} 个），翻 {pages} 页"
+    elif not max_pages:
+        note = f"看 {scan} 个，翻几页不限（保险 {HARD_MAX_PAGES} 页）"
+    else:
+        note = ""
+    return scan, pages, note
 
 
 def _hold(cfg: Config, task: "Task") -> float:
@@ -251,7 +261,7 @@ def run(
     lo, hi = _interval(cfg, dry_run=task.dry_run, override=task.interval_sec)
     hold = _hold(cfg, task)
     # 范围：留空就按「想发几条」自动推，日志里写明推出来的数
-    scan_cap, page_cap, scope_note = _scope(task.max_send, task.max_scan, task.max_pages)
+    scan_cap, page_cap, scope_note = _scope(task.max_scan, task.max_pages)
     sent_this_run = 0
     n_seen = 0          # 跨页累计「已查看」条数，用来对照 scan_cap
 
@@ -303,6 +313,7 @@ def run(
        "已分标签页：一个停在搜索结果，一个负责逐条点进去（你可以同时看到两边）")
 
     stop_all = False
+    empty_pages = 0     # 连续多少页一条都没发出去（挖完了的信号）
     # 被风控拦住时，出问题的那个页面必须原样留给人过验证——滑块的入口就在那儿。
     # 之前 finally 里无条件 close_work_tab()，提示还写着「页面已保留」，
     # 结果用户跑去看只剩一个搜索页（2026-10-28 现场就是这样）。
@@ -312,11 +323,12 @@ def run(
             if stopper.stopped:
                 res["停止原因"] = "用户停止"
                 break
+            sent_before_page = sent_this_run
 
-            # max_items 放一点余量：滚动过程中会看到重复/已处理的，
-            # 卡死在 max_scan 上会导致「看了 30 个但一个都没发」。
+            # 一页最多抽这么多卡片。滚动过程中会有重复的，给点余量；
+            # 但也不能无上限——单页滚太久既慢又容易被判定为机器。
             gen = sess.iter_search(task.keyword, page_no, task.filters,
-                                   max_items=scan_cap * 3 + 10)
+                                   max_items=min(300, scan_cap * 3 + 10))
             try:
                 for it in gen:
                     if stopper.stopped:
@@ -493,6 +505,28 @@ def run(
                     gen.close()
                 except Exception:
                     pass
+
+            # 一页翻完，一条都没发出去？连续几页这样就是这个词挖完了。
+            # 不加这道刹车，默认不限页数就会老老实实翻 20 页、每页 30 个全是
+            # 聊过的老客户——慢，而且持续给风控喂料。
+            if not stop_all and not stopper.stopped:
+                if sent_this_run == sent_before_page:
+                    empty_pages += 1
+                    ev(log, "page_no_send",
+                       f"第 {page_no} 页没有可发的新卖家（都聊过或标题不相关），"
+                       f"连续 {empty_pages}/{EMPTY_PAGE_LIMIT} 页")
+                    if empty_pages >= EMPTY_PAGE_LIMIT:
+                        res["停止原因"] = (
+                            f"连续 {EMPTY_PAGE_LIMIT} 页没有可发的新卖家"
+                            f"（翻到第 {page_no} 页）")
+                        ev(log, "empty_pages_stop",
+                           f"连续 {EMPTY_PAGE_LIMIT} 页一条都没发出去，说明「{task.keyword}」"
+                           "这个词基本挖完了。换个关键词、或者过几天再来；"
+                           "继续翻页只会把同一批老卖家再看一遍，还多喂风控。",
+                           level=logging.WARNING)
+                        break
+                else:
+                    empty_pages = 0
 
             if stop_all or stopper.stopped:
                 break
