@@ -48,6 +48,15 @@
   .chk .dot{width:6px;height:6px;border-radius:50%;background:#3a4152}
   .chk.on .dot{background:var(--accent)}
 
+  /* 三档去重：分段控件比「一个勾选框 + 一段解释」更不容易理解错 */
+  .seg{display:inline-flex;border:1px solid var(--line);border-radius:9px;
+       overflow:hidden;background:var(--panel2)}
+  .seg button{border:0;background:transparent;color:var(--muted);font:inherit;
+              font-size:12px;padding:7px 13px;cursor:pointer;transition:.15s}
+  .seg button+button{border-left:1px solid var(--line)}
+  .seg button:hover{color:var(--text)}
+  .seg button.on{background:var(--accent-dim);color:var(--accent);font-weight:600}
+
   .btn{border:0;border-radius:9px;padding:11px 18px;font-size:14px;font-weight:600;
        cursor:pointer;font-family:inherit;transition:.15s}
   .btn-main{background:var(--accent);color:#181400;width:100%}
@@ -248,10 +257,13 @@
       </div>
 
       <div class="row1">
-        <label class="chk" id="dedupeWrap" style="display:inline-flex;margin-bottom:10px">
-          <input type="checkbox" id="dedupe_seller" checked><span class="dot"></span>卖家去重：聊过的不再发
-        </label>
-        <div class="hint" id="dedupeHint" style="margin:0 0 14px"></div>
+        <label style="display:block;margin-bottom:6px">去重口径</label>
+        <div class="seg" id="dedupeSeg">
+          <button type="button" data-v="all" class="on">历史 + 本次</button>
+          <button type="button" data-v="run">只查本次</button>
+          <button type="button" data-v="off">都不查</button>
+        </div>
+        <div class="hint" id="dedupeHint" style="margin:8px 0 14px"></div>
       </div>
 
       <div class="row1">
@@ -314,6 +326,17 @@ let HOLD = 2, PLO = 3, PHI = 6;
 // 真发模式的间隔，同样从 config.yaml 读——页面写死数字的话，
 // 改配置之后提示就和实际行为对不上了
 let ILO = 10, IHI = 10;
+// 去重口径：all | run | off。同上，必须早于 init IIFE 声明（syncDedupe 会读它）。
+let DEDUPE = "all";
+// 三档写成完整句子，避免「勾着/不勾到底什么意思」要靠猜。
+// 同样必须早于 init IIFE：init 阶段就会调 syncDedupe() 写提示文案。
+const DEDUPE_HINT = {
+  all: "查历史 + 查本次：同一个卖家只打扰一次，命中历史会话（含「同步历史会话」导入的）就跳过。日常用这档。",
+  run: "只查本次：以前聊过的卖家这次照样会收到消息（换了话术想复跑老客户用这档）。"
+     + "同一轮里同一个卖家仍只发一次，不会连打好几遍。",
+  off: "历史、本次都不查：同一个卖家的多个商品会分别打招呼。"
+     + "只有想验证「同卖家多个商品能不能都发出去」时才用，日常容易招反感。",
+};
 
 // ---------- 初始化 ----------
 (function initChecks(){
@@ -331,9 +354,10 @@ let ILO = 10, IHI = 10;
     $("dryWrap").classList.toggle("on", i.checked);
     syncDry();
   });
-  $("dedupeWrap").addEventListener("click", e => {
-    e.preventDefault();
-    const i = $("dedupe_seller"); i.checked = !i.checked;
+  $("dedupeSeg").addEventListener("click", e => {
+    const b = e.target.closest("button[data-v]");
+    if (!b) return;
+    DEDUPE = b.dataset.v;
     syncDedupe();
   });
   syncDedupe();
@@ -353,24 +377,23 @@ function syncDry(){
   $("dryWrap").classList.toggle("on", on);
   $("dryHint").textContent = on
     ? `填完话术后停留 ${HOLD} 秒便于观察，然后自动关掉聊天页、进下一条；两条之间 ${PLO}–${PHI} 秒。全程不点「发 送」。` +
-      " 想看连续不断的填充过程，把上面的「卖家去重」也关掉——否则命中已聊过的卖家会直接跳过。"
+      " 想看连续不断的填充过程，把上面的去重口径改成「都不查」——否则命中历史卖家会直接跳过。"
     : `关闭时按真实节奏走：填完立即点发送，两条之间等 ${ILO === IHI ? ILO : ILO + "–" + IHI} 秒。`;
   $("dryHint").style.color = on ? "var(--warn)" : "";
   $("modeHint").textContent = on
     ? "试跑：会打开真实聊天页并输入话术，但一条都不会发出去。"
-    : ($("dedupe_seller").checked
-        ? "只有没聊过的卖家才会收到消息；聊过的一律跳过。"
-        : "⚠ 卖家去重已关闭，同一个卖家的多个商品都会收到消息。");
-  $("modeHint").style.color = (on || $("dedupe_seller").checked) ? "" : "var(--warn)";
+    : ({all: "只有没聊过的卖家才会收到消息；聊过的一律跳过。",
+        run: "只查本轮：以前聊过的这次也会收到消息，同一轮内同一个卖家只发一次。",
+        off: "⚠ 去重全关：同一个卖家的多个商品都会收到消息。"}[DEDUPE]
+       || "只有没聊过的卖家才会收到消息；聊过的一律跳过。");
+  $("modeHint").style.color = (on || DEDUPE === "all") ? "" : "var(--warn)";
 }
 
-// 开关状态直接写成人话，避免「勾着/不勾到底什么意思」要靠猜
 function syncDedupe(){
-  const on = $("dedupe_seller").checked;
-  $("dedupeWrap").classList.toggle("on", on);
-  $("dedupeHint").textContent = on
-    ? "同一个卖家只打扰一次：命中历史会话（含 sync-im 导入的）就跳过。"
-    : "不查卖家，只按商品走：同一个卖家的多个商品会分别打招呼。同一件商品仍不会发第二次。";
+  document.querySelectorAll("#dedupeSeg button").forEach(b =>
+    b.classList.toggle("on", b.dataset.v === (DEDUPE || "all")));
+  $("dedupeHint").textContent = DEDUPE_HINT[DEDUPE] || DEDUPE_HINT.all;
+  $("dedupeHint").style.color = DEDUPE === "off" ? "var(--warn)" : "";
   // modeHint 一句话同时受「试跑」和「去重」两个开关影响，统一由 syncDry 决定
   syncDry();
 }
@@ -383,7 +406,9 @@ fetch("/api/config").then(r => r.json()).then(d => {
     // 0 = 自动，输入框保持空白（placeholder 写着「自动」）
     $("max_scan").value = d.auto.max_scan || "";
     $("max_pages").value = d.auto.max_pages || "";
-    $("dedupe_seller").checked = d.auto.dedupe_seller !== false;
+    // 老配置里只有布尔 dedupe_seller，新配置是三档 dedupe；两种都认
+    DEDUPE = d.auto.dedupe
+      || (d.auto.dedupe_seller === false ? "off" : "all");
     HOLD = d.auto.draft_hold_sec ?? 2;
     PLO = d.auto.preview_min_interval_sec ?? 3;
     PHI = d.auto.preview_max_interval_sec ?? 6;
@@ -587,7 +612,7 @@ $("btnStart").onclick = async () => {
     template: $("template").value,
     interval_sec: $("interval_sec").value,
     dry_run: $("dry_run").checked,
-    dedupe_seller: $("dedupe_seller").checked,
+    dedupe: DEDUPE,
     sync_first: $("sync_first").checked,
   };
   const r = await fetch("/api/start", {method:"POST", headers:{"Content-Type":"application/json"},
@@ -678,6 +703,8 @@ function render(result){
   // 标题不沾边的商品会在打开聊天页之前就被跳过（闲鱼搜索会混进同类目
   // 但完全无关的东西）。只在真的有跳过时才多显示一格，不占位置。
   if ((s["不相关跳过"] ?? 0) > 0) cells.push(["不相关跳过", s["不相关跳过"]]);
+  // 翻页重叠导致的重复：不显示的话，「已查看 12、发出 3、跳过 2」会对不上账
+  if ((s["重复跳过"] ?? 0) > 0) cells.push(["重复跳过", s["重复跳过"]]);
   $("stats").innerHTML = cells.map(([k,v]) =>
     `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join("");
 

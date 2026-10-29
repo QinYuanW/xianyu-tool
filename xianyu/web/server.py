@@ -222,6 +222,20 @@ def _num(p: dict, key: str) -> float | None:
         return None
 
 
+def _pick_dedupe(p: dict, cfg) -> str:
+    """去重口径，三档。
+
+    新前端的 segmented 控件传 `dedupe: all|run|off`；老页面（浏览器还开着
+    旧标签页）传的是布尔 `dedupe_seller`，按下表翻译，别让用户的选择丢失。
+    都没传才回落到 config。
+    """
+    if p.get("dedupe"):
+        return str(p["dedupe"])
+    if "dedupe_seller" in p:
+        return "all" if p["dedupe_seller"] else "off"
+    return str((cfg.auto or {}).get("dedupe") or "all")
+
+
 def _cookie_db(cfg):
     """profile 里的 Cookies 库路径。Chrome 120+ 放在 Default/Network/ 下。
 
@@ -545,10 +559,8 @@ def _worker(p: dict):
             max_pages=int(_num(p, "max_pages") or 0),
             template=str(p.get("template") or ""),
             dry_run=bool(p.get("dry_run")),
-            # 表单里是个开关，不传时按 config 的默认值来。
-            # 注意不能写 p.get("dedupe_seller", True)：前端明确传 false 时也得尊重。
-            dedupe_seller=bool(p["dedupe_seller"]) if "dedupe_seller" in p
-            else bool(cfg.auto.get("dedupe_seller", True)),
+            # 表单里是个三档选择（历史+本次 / 只本次 / 都不查），不传时按 config 来。
+            dedupe=_pick_dedupe(p, cfg),
             # 控制台的「发送间隔」：留空就走 config 的 auto.min/max_interval_sec。
             # 只影响真发，试跑仍然用 preview_* 那组快节奏。
             interval_sec=_num(p, "interval_sec"),

@@ -319,7 +319,7 @@ def do_auto(cfg: Config, sess: "Session", store: Store, log, only: list[str] | N
       1. 不做本地商品筛选。想收窄范围就让闲鱼自己筛（uifilter 去点它的控件）。
       2. 不等人敲回车。发送由程序完成，成功后立刻写库，下次不会再打扰同一个卖家。
     """
-    from .auto import Task
+    from .auto import DEDUPE_LABEL, Task
     from .auto import run as auto_run
 
     kw = (only[0] if only else "") or (cfg.keywords[0].name if cfg.keywords else "")
@@ -349,8 +349,9 @@ def do_auto(cfg: Config, sess: "Session", store: Store, log, only: list[str] | N
         dry_run=args.dry_run,
         hold_sec=args.hold,
         interval_sec=args.interval,
-        dedupe_seller=(not args.no_seller_dedup) if args.no_seller_dedup
-        else bool(cfg.auto.get("dedupe_seller", True)),
+        dedupe=(args.dedupe
+                or ("off" if args.no_seller_dedup
+                    else str(cfg.auto.get("dedupe") or "all"))),
     )
 
     if not task.dry_run and not cfg.outreach.get("auto_send_ack"):
@@ -367,7 +368,7 @@ def do_auto(cfg: Config, sess: "Session", store: Store, log, only: list[str] | N
     print("\n" + "=" * 62)
     print(f" 关键词：{kw}")
     print(f" 页面筛选：{ {k: v for k, v in filters.items() if v} }")
-    print(f" 卖家去重：{'开（聊过的不再发）' if task.dedupe_seller else '关（只看商品）'}")
+    print(f" 去重：{DEDUPE_LABEL.get(task.dedupe, task.dedupe)}")
     if task.dry_run:
         print(f" 扫描 {res.get('扫描', 0)} 个商品 → 填了话术 {res.get('已填话术', 0)} 条"
               f"（--dry-run，没有发送）")
@@ -424,8 +425,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="试跑时填完话术在聊天页停留几秒再返回（默认取 config.auto.draft_hold_sec）")
     ap.add_argument("--interval", type=float, default=None,
                     help="两条消息之间的固定等待秒数（默认取 config.auto.min/max_interval_sec）")
+    ap.add_argument("--dedupe", default="",
+                    choices=["", "all", "run", "off"],
+                    help="去重口径：all=历史+本次（默认）｜run=只查本次（历史聊过的也会再发，"
+                         "但同轮同卖家只发一次）｜off=都不查")
     ap.add_argument("--no-seller-dedup", action="store_true",
-                    help="关掉卖家去重：只按商品走，同一个卖家的多个商品会分别打招呼")
+                    help="等价于 --dedupe off：只按商品走，同一个卖家的多个商品会分别打招呼")
     ap.add_argument("--port", type=int, default=0, help="web 控制台端口，默认 8777")
     # ---- stats 专用 ----
     ap.add_argument("--days", type=int, default=14, help="stats 看板的趋势天数，默认 14")

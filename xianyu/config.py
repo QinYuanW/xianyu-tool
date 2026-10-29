@@ -63,8 +63,9 @@ DEFAULTS: dict[str, Any] = {
         # 标题相关性闸门：smart=只给标题沾边的卖家发；off=列表里有什么发什么。
         # 闲鱼搜索会混进同类目但完全无关的商品（搜"数字人接口"出"三国全面战争"）。
         "title_match": "smart",
-        # 卖家去重：开 = 同一个卖家只打扰一次；关 = 只按商品走（同卖家多个商品各发一次）
-        "dedupe_seller": True,
+        # 去重口径：all=历史+本次都查（默认）｜run=只查本次（历史聊过的也会再发）
+        # ｜off=都不查（同卖家多个商品各发一次）。控制台可临时改。
+        "dedupe": "all",
         # 前端表单的默认值。实际运行时以前端提交的为准。
         "filters": {
             "sort": "综合",
@@ -211,8 +212,14 @@ class Config:
 def load(path: str | Path) -> Config:
     p = Path(path).resolve()
     if not p.exists():
-        raise FileNotFoundError(f"找不到配置文件: {p}")
+        raise FileNotFoundError(f"配置文件不存在: {p}")
     raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    auto_raw = raw.get("auto") or {}
+    # 旧键兜底：以前是布尔开关 auto.dedupe_seller，现在换成三档 auto.dedupe。
+    # 老配置文件不该因为升级就悄悄变成默认值——true→all、false→off 照原意搬过来。
+    if "dedupe" not in auto_raw and "dedupe_seller" in auto_raw:
+        raw.setdefault("auto", {})["dedupe"] = (
+            "all" if auto_raw["dedupe_seller"] else "off")
     merged = _deep_merge(DEFAULTS, raw)
     cfg = Config(merged, p.parent)
     cfg.validate()

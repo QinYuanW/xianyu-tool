@@ -12,11 +12,17 @@
   处理到第 20 条时那条商品可能已经下架/改价，而我们拿的是十几分钟前的快照。
   代价是拿不到总数，进度只能显示「已看 N 条」。
 
-卖家去重开关（task.dedupe_seller）：
-  开：同一个卖家只打扰一次，命中历史会话就跳过（默认）
-  关：只按商品走，同一个卖家多个商品会分别打招呼。
-      「只找商品不管人是否重复」的场景用这个。注意关掉后唯一的防重复只剩
-      商品级 handled——同一件商品仍然不会被发第二次。
+去重口径（task.dedupe）：
+  all ：同一个卖家只打扰一次，命中历史会话就跳过（默认）
+  run ：只查本次。历史聊过的不算跳过理由，但同一轮里同一个卖家/商品只发一次。
+        「换了个话术，想把老客户也再问一遍」用这个——它不会让同一批人
+        在一轮里被连打两遍，也不会因为「以前发过」而一条都发不出去。
+  off ：历史、本次都不查。只按商品走，同一个卖家的多个商品会分别打招呼。
+        注意 off 与 run 的差别很小，真正常用的是 run；留着 off 是为了
+        「验证同一卖家的多个商品能不能都发出去」这种排查场景。
+
+商品级 always 去重：无论上面哪一档，同一件商品在同一轮里只处理一次
+（翻页重叠时会被 seen_items 拦下）。这是纯粹的重复劳动，不属于策略选择。
 
 安全边界（不是技术限制，是刻意保留）：
   - 单次/当日配额照旧生效，默认只发几条
@@ -41,6 +47,32 @@ from .ratelimit import Pacer
 from .store import Store
 
 
+_DEDUPE_ALIASES = {
+    "all": "all", "both": "all", "history": "all", "on": "all", "true": "all", "yes": "all",
+    "run": "run", "session": "run", "current": "run", "once": "run", "batch": "run",
+    "off": "off", "none": "off", "false": "off", "no": "off", "disable": "off",
+}
+
+# 打印用的人话。日志/CLI 都从这里取，避免两处文案各说各的。
+DEDUPE_LABEL = {
+    "all": "开（历史 + 本次都查）",
+    "run": "只查本次（历史聊过的也会再发）",
+    "off": "关（同一个卖家可重复打扰）",
+}
+
+
+def _norm_dedupe(v) -> str:
+    """把各种写法收敛成 all / run / off。
+
+    兼容旧配置里的布尔值 `dedupe_seller: true|false`：true=all，false=off。
+    认不出来的值一律退回 all——宁可少发，也不该在用户没明确要求时重复骚扰。
+    """
+    if isinstance(v, bool):
+        return "all" if v else "off"
+    s = str(v or "all").strip().lower()
+    return _DEDUPE_ALIASES.get(s, "all")
+
+
 @dataclass
 class Task:
     """一次自动运行的全部参数，由前端表单或 CLI 参数构造。"""
@@ -55,13 +87,33 @@ class Task:
     max_pages: int = 0          # 0 = 自动
     template: str = ""          # 空 = 用 config 里的默认话术
     dry_run: bool = False       # 只填不发
-    dedupe_seller: bool = True  # 卖家去重：聊过的不再发
+    # 去重口径，三档：
+    #   "all" —— 查历史（sellers/items 里的都算聊过）+ 本次也查（默认）
+    #   "run" —— 只查本次：历史聊过的不作为跳过理由，但同一轮里同一个卖家/商品
+    #            不会重复发。换话术、老客户复跑的场合用这个。
+    #   "off" —— 都不查：同一个卖家的多个商品会分别打招呼（同一商品本次仍只发一次）
+    dedupe: str = "all"
     # 试跑时填完话术在聊天页停留几秒再返回。人要在浏览器里看清「填进去了、
     # 但没发出去」，0.2 秒一闪而过等于没演示。仅 dry_run 生效。
     hold_sec: float | None = None
     # 两条消息之间的固定等待秒数（控制台表单/--interval）。None = 用 config 的区间。
     # 只影响真发，试跑仍走 preview_* 那组快节奏。
     interval_sec: float | None = None
+
+    def __post_init__(self) -> None:
+        self.dedupe = _norm_dedupe(self.dedupe)
+
+    # ---- 派生：把三档拆成两个开关，主循环里就不必到处比较字符串 ----
+    @property
+    def dedupe_hist(self) -> bool:
+        """是否把历史记录当跳过依据（查 sellers / items 表）。"""
+        return self.dedupe == "all"
+
+    @property
+    def dedupe_run(self) -> bool:
+        """本次运行内是否防重复（同一卖家/同一商品只处理一次）。"""
+        return self.dedupe in ("all", "run")
+
 
 
 class Stopper:
@@ -96,6 +148,21 @@ def _handled_items(store: Store) -> set[str]:
         return {r["item_id"] for r in cur.fetchall()}
     except Exception:
         return set()
+
+
+def _item_gate(iid: str, handled: set[str], seen: set[str]) -> str:
+    """商品级闸门：'dup'=本次已看过 / 'hist'=历史处理过 / ''=该处理。
+
+    无论哪种去重口径，同一件商品在同一轮里都只处理一次。翻页重叠是常态，
+    重复处理纯属白点一次：多一个请求、多一次被风控看见的机会，什么也换不来。
+    """
+    if not iid:
+        return ""
+    if iid in seen:
+        return "dup"
+    if iid in handled:
+        return "hist"
+    return ""
 
 
 def _contacted_sellers(store: Store) -> set[str]:
@@ -241,17 +308,23 @@ def run(
     """
     stopper = stopper or Stopper()
     out: list[dict] = records if records is not None else []
-    res = {"扫描": 0, "不相关跳过": 0, "已聊过跳过": 0, "已发送": 0, "发送失败": 0,
-           "已填话术": 0, "历史已处理": 0, "停止原因": ""}
+    res = {"扫描": 0, "不相关跳过": 0, "已聊过跳过": 0, "重复跳过": 0,
+           "已发送": 0, "发送失败": 0, "已填话术": 0, "历史已处理": 0, "停止原因": ""}
 
     template = task.template or cfg.outreach["message_template"]
     signature = cfg.outreach.get("signature", "")
 
-    # 卖家去重关掉时，直接给空集：open_chat_and_draft 就永远不会返回
-    # seller_already_contacted。这里不留着集合并加个开关判断，是因为
-    # 那个函数只认「集合里有没有」，空集是最不容易出错的表达。
-    contacted = _contacted_sellers(store) if task.dedupe_seller else set()
-    handled = _handled_items(store)
+    # 去重分两个方向，必须分开装：
+    #   contacted —— 交给 open_chat_and_draft 判「这个卖家聊过没有」。
+    #   handled   —— 商品级「这条已经处理过」，在这里判。
+    # 历史口径（dedupe_hist）决定初始装不装历史数据；本次口径（dedupe_run）
+    # 决定跑动中要不要往里加。只查本次时初始集是空的，于是「换话术给老客户
+    # 复跑」能发出去，而同一轮里同一个卖家仍然不会被自己拦第二次。
+    contacted = _contacted_sellers(store) if task.dedupe_hist else set()
+    handled = _handled_items(store) if task.dedupe_hist else set()
+    # 本次已经看过的商品。翻页时常有重叠，无论哪种去重口径都不该重复处理同一件
+    # 商品——那是纯粹的白点一次（多一次请求、多一次被风控看见的机会）。
+    seen_items: set[str] = set()
     pacer = Pacer(cfg.outreach, store.count_sent_today(), log,
                   run_limit=task.max_send)
     # 标题过滤：默认开。关掉就是「列表里有什么就发什么」——只有在你明知
@@ -276,9 +349,15 @@ def run(
     ev(log, "auto_start",
        f"自动模式启动：关键词「{task.keyword}」，筛选 {task.filters or '无'}，"
        f"最多发 {task.max_send} 条，{task.dry_run and '只填不发' or '真发'}，"
-       f"卖家去重 {'开' if task.dedupe_seller else '关'}",
+       f"去重 {DEDUPE_LABEL[task.dedupe]}",
        keyword=task.keyword, filters=task.filters,
-       max_send=task.max_send, dedupe_seller=task.dedupe_seller)
+       max_send=task.max_send, dedupe=task.dedupe)
+    if task.dedupe == "run":
+        # 这一档最容易误解成「完全不去重」，运行时明确说一次，免得看到老客户
+        # 收到消息以为程序坏了。
+        ev(log, "auto_dedupe_run",
+           "历史记录不作为跳过理由：以前聊过的卖家这次也会收到消息；"
+           "同一轮里同一个卖家只发一次")
     if not task.dry_run:
         src = "表单/命令行指定" if task.interval_sec is not None else "config.yaml"
         ev(log, "auto_pace",
@@ -373,10 +452,18 @@ def run(
                     _tick(i=n_seen, page=page_no, item=iid,
                           title=(it.get("title") or "")[:40], price=it.get("price"))
 
-                    if iid and iid in handled:
-                        res["历史已处理"] += 1
-                        ev(log, "auto_skip_item", f"商品 {iid} 之前处理过，跳过")
-                        continue
+                    if iid:
+                        gate = _item_gate(iid, handled, seen_items)
+                        seen_items.add(iid)
+                        if gate == "dup":
+                            res["重复跳过"] += 1
+                            ev(log, "auto_dup_item",
+                               f"商品 {iid} 本次已经看过，跳过（翻页重叠）")
+                            continue
+                        if gate == "hist":
+                            res["历史已处理"] += 1
+                            ev(log, "auto_skip_item", f"商品 {iid} 之前处理过，跳过")
+                            continue
 
                     # ---- 相关性：闲鱼搜索结果很杂，标题不沾边的直接放过 ----
                     # 不打开聊天页、不发消息。只记一条日志和一个计数，
@@ -436,9 +523,10 @@ def run(
 
                     if ok and detail.startswith("sent"):
                         store.bump_seller(sel_key, it.get("seller_name", ""))
-                        # 去重关掉时绝不能往 contacted 里加，
-                        # 否则同一次运行里第二个同卖家商品就会被自己拦下
-                        if task.dedupe_seller and sel_key:
+                        # 本次口径关掉时绝不能往 contacted 里加，
+                        # 否则同一次运行里第二个同卖家商品就会被自己拦下——
+                        # 那正是 off 档要放开的场景。
+                        if task.dedupe_run and sel_key:
                             contacted.add(sel_key)
                         store.set_item_status(iid, "contacted", "auto_sent")
                         store.log_action(iid, sel_key, "auto_sent", True, detail)

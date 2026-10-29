@@ -23,7 +23,7 @@ payload = {
     "sort": "综合", "time": "最新", "order": "", "checks": [],
     "max_send": 3, "max_scan": 8, "max_pages": 1, "template": "",
     "dry_run": True,
-    "dedupe_seller": False,
+    "dedupe": "off",
 }
 print("start:", call("/api/start", payload))
 
