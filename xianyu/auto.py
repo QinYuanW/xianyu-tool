@@ -357,6 +357,19 @@ def run(
                     iid = it.get("item_id") or ""
                     n_seen += 1
                     res["扫描"] = n_seen
+
+                    # 落库。看板的「关键词统计」和「同一商品不重复处理」都靠
+                    # items 表，但 auto 以前从来不写这里——只有 collect 会写。
+                    # 后果有两个，都是静默的：
+                    #   1) 看板上永远只有 config.yaml 里预设的那几个采集词，
+                    #      控制台实际搜的「数字人接口」一条都不出现；
+                    #   2) set_item_status 对不存在的行是 UPDATE 无匹配 = 白写，
+                    #      _handled_items() 因此一直是空集，商品级去重从没生效
+                    #      （2026-10-29 实测：71 条 auto_sent 找不到对应 items 行）。
+                    # 必须在任何 set_item_status 之前写，否则后面全是空更新。
+                    if iid:
+                        store.touch_item(it, task.keyword)
+
                     _tick(i=n_seen, page=page_no, item=iid,
                           title=(it.get("title") or "")[:40], price=it.get("price"))
 
@@ -370,6 +383,10 @@ def run(
                     # 这样「为什么只发了 3 条」在界面上就能自己解释清楚。
                     if title_gate and not title_relevant(it.get("title"), task.keyword):
                         res["不相关跳过"] += 1
+                        # 记成 rejected：看板「被规则拦截」那一列数的就是它，
+                        # 不写的话这一列对自动模式永远是 0，看起来像没拦过东西。
+                        if iid:
+                            store.set_item_status(iid, "rejected", "title_irrelevant")
                         ev(log, "auto_skip_irrelevant",
                            f"标题跟「{task.keyword}」不沾边，跳过（不发消息）："
                            f"{(it.get('title') or '')[:34]}")
